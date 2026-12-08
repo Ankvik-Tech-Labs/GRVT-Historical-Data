@@ -611,7 +611,16 @@ def test_run_date_collects_snapshots_only_for_newest_day(
         def close(self):
             pass
 
+    class NoRelease:
+        def __init__(self, *a, **kw):
+            pass
+
+        def release(self, day):
+            return None
+
     monkeypatch.setattr(cli, "GrvtAPI", lambda *a, **kw: Stub())
+    monkeypatch.setattr(cli, "ObservedGitHub", NoRelease)
+    monkeypatch.setattr(cli, "prune_if_critical", lambda *a, **kw: [])
     monkeypatch.setattr(cli, "download_trades", lambda *a, **kw: report())
     collected = []
     monkeypatch.setattr(
