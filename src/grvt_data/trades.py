@@ -8,7 +8,7 @@ import time
 from datetime import UTC, date, datetime
 from pathlib import Path
 
-from .api import CursorRejected, GrvtAPI
+from .api import CursorRejected, GrvtAPI, UnsupportedInstrument
 from .config import Config, Instrument, remaining_seconds
 from .storage import TRADE_SCHEMA, write_json_atomic, write_parquet_atomic
 
@@ -281,6 +281,19 @@ def _instrument(api, root, instrument, start, end):
         write_parquet_atomic(Path(state["path"]), rows, TRADE_SCHEMA)
         state = {**state, "complete": True, "error": None}
         write_json_atomic(progress_path, state)
+    except UnsupportedInstrument as exc:
+        # Permanent venue refusal: record an explicit, empty, terminal result so
+        # the day can complete instead of being retried forever. The reason is
+        # kept in the state and therefore in the public manifest.
+        write_parquet_atomic(Path(initial_state["path"]), [], TRADE_SCHEMA)
+        state = {
+            **initial_state,
+            "pagination_exhausted": True,
+            "complete": True,
+            "error": None,
+            "unsupported": f"{type(exc).__name__}: {exc}",
+        }
+        write_json_atomic(progress_path, state)
     except Exception as exc:  # noqa: BLE001 — per-instrument failures must remain explicit
         # A failed write may have committed its page before reporting an error,
         # or may only have changed in-memory candidate state. Replay actual
@@ -359,7 +372,7 @@ def download_trades(
     relevant = [
         s
         for s in result["instruments"].values()
-        if s.get("pages", 0) or s.get("complete")
+        if not s.get("unsupported") and (s.get("pages", 0) or s.get("complete"))
     ]
     provenance_complete = all(
         s.get("query_provenance_complete") is True

@@ -9,17 +9,64 @@ import shutil
 import subprocess
 import tempfile
 import time
+from urllib.parse import quote
 from datetime import date, datetime
 from pathlib import Path
 
 from .archive import bundle_path, verify_journal
 from .config import Config, remaining_seconds
-from .storage import publication_db
+from .manifest import FORMAT as SHARDED_MANIFEST_FORMAT, manifest_summary
+from .manifest import read_ledger_manifest
+from .storage import decode_ledger_json, encode_ledger_json, publication_db
 
 POINTER = re.compile(
     r"^Active revision: ([1-9][0-9]*), (manifest-rev[0-9]+\.json), sha256 ([0-9a-f]{64})$",
     re.MULTILINE,
 )
+_STREAM_RETRIES = 2
+_ERROR_TAIL_BYTES = 4096
+_SAFE_ERROR_CHARS = 400
+
+
+class AssetStreamError(RuntimeError):
+    """A bounded, sanitized remote-asset stream failure."""
+
+    def __init__(self, asset_id, name, returncode, stderr):
+        text = _sanitize_stderr(stderr)
+        retryable = _retryable_stream_error(returncode, text)
+        super().__init__(
+            f"GitHub asset stream failed: id={asset_id} name={_safe_asset_name(name)} "
+            f"exit={returncode} retryable={str(retryable).lower()} stderr={text!r}"
+        )
+        self.retryable = retryable
+
+
+def _safe_asset_name(value):
+    text = str(value or "unknown")
+    return "".join(c for c in text if c.isprintable() and c not in "\r\n")[:120]
+
+
+def _sanitize_stderr(value):
+    text = value.decode("utf-8", errors="replace") if isinstance(value, bytes) else str(value)
+    text = "".join(c for c in text if c.isprintable() or c in "\t")
+    text = re.sub(r"(?i)\b(?:gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,})\b", "[REDACTED]", text)
+    text = re.sub(r"(?i)(authorization\s*[:=]\s*(?:bearer\s+)?)[^\s,;]+", r"\1[REDACTED]", text)
+    text = re.sub(r"(?i)(https?://[^\s?]+)\?[^\s]+", r"\1?[REDACTED]", text)
+    text = re.sub(r"(?i)(token|secret|password)(\s*[:=]\s*)[^\s,;]+", r"\1\2[REDACTED]", text)
+    return text[-_SAFE_ERROR_CHARS:]
+
+
+def _retryable_stream_error(returncode, stderr):
+    if returncode == 0 or re.search(r"(?i)HTTP\s+(401|403|404)\b", stderr):
+        return False
+    return bool(
+        re.search(
+            r"(?i)(?:HTTP\s+(?:429|500|502|503|504)\b|rate.?limit|temporar(?:y|ily)|"
+            r"timed?\s*out|connection\s+(?:reset|refused)|network is unreachable|"
+            r"TLS handshake|unexpected EOF|bad gateway|service unavailable)",
+            stderr,
+        )
+    )
 
 
 def _pointer(release):
@@ -69,7 +116,9 @@ class GitHub:
             raise RuntimeError(
                 f"GitHub command failed ({result.returncode}): {message[:500]}"
             )
-        if not json_output or not result.stdout.strip():
+        if not json_output:
+            return result.stdout
+        if not result.stdout.strip():
             return None
         if "--paginate" in args:
             # gh 2.46 has --paginate but no --slurp: stdout is consecutive
@@ -126,20 +175,93 @@ class GitHub:
             },
         )
 
-    def upload(self, release, path):
-        # No --clobber: overwriting an immutable asset is never an option.
-        return self._run(
-            [
-                "release",
-                "upload",
-                release["tag_name"],
-                str(path),
-                "--repo",
-                self.config.repo,
-            ],
-            json_output=False,
-            maximum=self.config.per_date_deadline_seconds,
+    def upload(self, release, path, *, clobber=False):
+        # `gh release upload` performs a GraphQL release-by-tag lookup for
+        # every asset. That lookup can exhaust GraphQL quota on sharded
+        # manifests. Use the REST upload endpoint directly through `gh api`,
+        # which retains gh's authentication without invoking GraphQL.
+        path = Path(path)
+        if clobber:
+            existing = next(
+                (
+                    asset
+                    for asset in release.get("assets", [])
+                    if asset.get("name") == path.name
+                ),
+                None,
+            )
+            if existing is not None:
+                # This is called only after publish_revision has proved that
+                # the asset is an unprotected starter on an unpublished draft.
+                self.delete(existing)
+        url = (
+            f"https://uploads.github.com/{self.base}/releases/"
+            f"{release['id']}/assets?name={quote(path.name, safe='')}"
         )
+        args = [
+            "api",
+            "--method",
+            "POST",
+            url,
+            "--input",
+            str(path),
+            "--header",
+            "Content-Type: application/octet-stream",
+        ]
+        try:
+            attempt = 0
+            rate_limit_delays = (60.0, 120.0, 300.0, 600.0, 900.0)
+            while True:
+                try:
+                    return self._run(
+                        args,
+                        json_output=True,
+                        maximum=self.config.per_date_deadline_seconds,
+                    )
+                except RuntimeError as error:
+                    message = str(error).lower()
+                    if "rate limit" in message or "secondary rate" in message:
+                        if attempt >= len(rate_limit_delays):
+                            raise
+                        delay = rate_limit_delays[attempt]
+                        remaining_seconds(self.deadline, delay)
+                        time.sleep(delay)
+                        attempt += 1
+                        continue
+                    raise
+        except RuntimeError:
+            # GitHub can finish creating an asset but return an ambiguous upload
+            # error (for example, a retry gets HTTP 422 because that name now
+            # exists). Treat it as success only after observing an uploaded
+            # asset with the exact local bytes. A `starter` asset is incomplete
+            # and remains an error for the caller to repair safely.
+            tag = release["tag_name"]
+            if not tag.startswith("data-"):
+                raise
+            try:
+                observed = self.release(tag.removeprefix("data-"))
+                remote = next(
+                    (
+                        asset
+                        for asset in observed["assets"]
+                        if asset["name"] == Path(path).name
+                    ),
+                    None,
+                ) if observed else None
+                if (
+                    remote is not None
+                    and remote.get("state") == "uploaded"
+                    and remote["size"] == Path(path).stat().st_size
+                ):
+                    digest = hashlib.sha256()
+                    with Path(path).open("rb") as stream:
+                        for block in iter(lambda: stream.read(1024**2), b""):
+                            digest.update(block)
+                    if self.hash(remote) == digest.hexdigest():
+                        return remote
+            except RuntimeError:
+                pass
+            raise
 
     def delete(self, asset):
         self._run(
@@ -176,52 +298,174 @@ class GitHub:
         end = time.monotonic() + remaining_seconds(
             self.deadline, self.config.per_date_deadline_seconds
         )
-        with tempfile.TemporaryFile() as errors:
-            process = subprocess.Popen(
-                command, stdout=subprocess.PIPE, stderr=errors, pass_fds=_fds()
-            )
-            digest = hashlib.sha256()
-            selector = selectors.DefaultSelector()
-            selector.register(process.stdout, selectors.EVENT_READ)
-            try:
-                while selector.get_map():
-                    remaining_seconds(self.deadline)
-                    budget = end - time.monotonic()
-                    if budget <= 0:
-                        raise TimeoutError("remote hash command exceeded budget")
-                    for key, _ in selector.select(min(0.1, budget)):
-                        chunk = os.read(key.fd, 1024**2)
-                        if chunk:
-                            digest.update(chunk)
-                        else:
-                            selector.unregister(key.fileobj)
-                process.wait(
-                    timeout=remaining_seconds(
-                        self.deadline, max(0.001, end - time.monotonic())
-                    )
+        for attempt in range(_STREAM_RETRIES + 1):
+            with tempfile.TemporaryFile() as errors:
+                process = subprocess.Popen(
+                    command, stdout=subprocess.PIPE, stderr=errors, pass_fds=_fds()
                 )
-                if process.returncode:
-                    raise RuntimeError("GitHub asset stream failed")
-            finally:
-                selector.close()
-                process.stdout.close()
-                if process.poll() is None:
-                    process.kill()
-                    process.wait()
-            return digest.hexdigest()
+                digest = hashlib.sha256()
+                selector = selectors.DefaultSelector()
+                selector.register(process.stdout, selectors.EVENT_READ)
+                try:
+                    while selector.get_map():
+                        remaining_seconds(self.deadline)
+                        budget = end - time.monotonic()
+                        if budget <= 0:
+                            raise TimeoutError("remote hash command exceeded budget")
+                        for key, _ in selector.select(min(0.1, budget)):
+                            chunk = os.read(key.fd, 1024**2)
+                            if chunk:
+                                digest.update(chunk)
+                            else:
+                                selector.unregister(key.fileobj)
+                    process.wait(
+                        timeout=remaining_seconds(
+                            self.deadline, max(0.001, end - time.monotonic())
+                        )
+                    )
+                    if process.returncode:
+                        errors.seek(0, os.SEEK_END)
+                        length = errors.tell()
+                        errors.seek(max(0, length - _ERROR_TAIL_BYTES))
+                        failure = AssetStreamError(
+                            asset.get("id"),
+                            asset.get("name"),
+                            process.returncode,
+                            errors.read(_ERROR_TAIL_BYTES),
+                        )
+                        if not failure.retryable or attempt >= _STREAM_RETRIES:
+                            raise failure
+                    else:
+                        return digest.hexdigest()
+                finally:
+                    selector.close()
+                    process.stdout.close()
+                    if process.poll() is None:
+                        process.kill()
+                        process.wait()
+            delay = min(0.5 * (2**attempt), 2.0)
+            remaining_seconds(self.deadline, min(delay, max(0.001, end - time.monotonic())))
+            time.sleep(min(delay, max(0.0, end - time.monotonic())))
+        raise RuntimeError("unreachable asset stream retry state")
+
+    def _manifest_loader(self, day):
+        release = None
+        assets = None
+
+        def load_json_asset(record):
+            nonlocal release, assets
+            if assets is None:
+                release = self.release(day)
+                if release is None:
+                    raise ValueError(f"missing GitHub release for manifest {day}")
+                assets = {asset["name"]: asset for asset in release["assets"]}
+            remote = assets.get(record["name"])
+            if (
+                remote is None
+                or remote.get("state") != "uploaded"
+                or remote.get("size") != record["size"]
+            ):
+                raise ValueError(
+                    f"published manifest asset missing or changed: {record['name']}"
+                )
+            if not 0 < record["size"] <= 1024**3:
+                raise ValueError(f"invalid published manifest asset size: {record['name']}")
+            payload = self._run(
+                [
+                    "api",
+                    f"{self.base}/releases/assets/{remote['id']}",
+                    "-H",
+                    "Accept: application/octet-stream",
+                ],
+                json_output=False,
+                maximum=self.config.per_date_deadline_seconds,
+            )
+            if len(payload) != record["size"]:
+                raise ValueError(
+                    f"published manifest asset size mismatch: {record['name']}"
+                )
+            if hashlib.sha256(payload).hexdigest() != record["sha256"]:
+                raise ValueError(
+                    f"published manifest asset hash mismatch: {record['name']}"
+                )
+            value = json.loads(payload)
+            if not isinstance(value, dict):
+                raise ValueError(
+                    f"published manifest asset is not an object: {record['name']}"
+                )
+            return value
+
+        return load_json_asset
+
+    def ledger_root(self, db, day, row):
+        if row["manifest_json"]:
+            return decode_ledger_json(row["manifest_json"])
+        load_json_asset = self._manifest_loader(day)
+        return load_json_asset(_manifest_asset(db, row))
+
+    def ledger_manifest(self, db, day, row, root=None):
+        root = root if root is not None else self.ledger_root(db, day, row)
+        load_json_asset = self._manifest_loader(day)
+        return read_ledger_manifest(
+            db,
+            day,
+            row["revision"],
+            root,
+            payload_loader=load_json_asset,
+        )
 
 
-def _manifest_asset(row):
-    journal = json.loads(row["journal_json"])
-    return next(a for a in journal["assets"] if a["dataset"] == "manifest")
+def _revision_assets(db, row):
+    if row["journal_json"]:
+        return decode_ledger_json(row["journal_json"])["assets"]
+    return [
+        decode_ledger_json(part[0])
+        for part in db.execute(
+            "SELECT record_json FROM parts WHERE day=? AND revision=? ORDER BY name",
+            (row["day"], row["revision"]),
+        )
+    ]
 
 
-def _expected(manifest, manifest_asset):
+def _manifest_asset(db, row):
+    return next(
+        a for a in _revision_assets(db, row) if a["dataset"] == "manifest"
+    )
+
+
+def _pruned_request(request):
+    """Keep only request fields used by scheduling after local pruning."""
+    report = request.get("trade_report") or {}
+    compacted = {
+        "end_ns": request.get("end_ns"),
+        "trade_report": {
+            "complete": report.get("complete", False),
+            "start_ns": report.get("start_ns"),
+            "end_ns": report.get("end_ns"),
+            "instruments": {
+                name: {"path": record.get("path")}
+                for name, record in (report.get("instruments") or {}).items()
+            },
+        },
+    }
+    if "recovery_journals" in request:
+        compacted["recovery_journals"] = request["recovery_journals"]
+    return compacted
+
+
+def _manifest_shards(stored_manifest):
+    if stored_manifest.get("format") == SHARDED_MANIFEST_FORMAT:
+        return stored_manifest.get("shards", [])
+    return []
+
+
+def _expected(manifest, manifest_asset, manifest_shards=()):
     assets = [
         *manifest["depth"]["assets"],
         *manifest["trades"]["assets"],
         *manifest.get("ohlcv", {}).get("assets", []),
         *manifest.get("market", {}).get("assets", []),
+        *manifest_shards,
         manifest_asset,
     ]
     result = {}
@@ -267,19 +511,23 @@ def publish_revision(
         ).fetchone()
         if row is None or row["status"] == "sealing":
             raise ValueError("publication requires a sealed revision")
-        manifest = json.loads(row["manifest_json"])
-        asset = _manifest_asset(row)
-        expected = _expected(manifest, asset)
-        journal = json.loads(row["journal_json"])
-        own = {a["name"]: a for a in journal["assets"]}
+        manifest = github.ledger_root(db, day, row)
+        logical_manifest = github.ledger_manifest(db, day, row, manifest)
+        asset = _manifest_asset(db, row)
+        shards = _manifest_shards(manifest)
+        expected = _expected(logical_manifest, asset, shards)
+        own = {a["name"]: a for a in _revision_assets(db, row)}
+        journal = {"day": str(day), "revision": revision, "assets": list(own.values())}
         release = github.release(day)
         pointer = _pointer(release) if release else None
-        protected = set()
-        for previous in db.execute(
-            "SELECT journal_json FROM revisions WHERE day=? AND (status='committed' OR commit_attempted=1)",
-            (str(day),),
-        ):
-            protected.update(a["name"] for a in json.loads(previous[0])["assets"])
+        protected = {
+            previous[0]
+            for previous in db.execute(
+                "SELECT p.name FROM parts p JOIN revisions r USING(day,revision) "
+                "WHERE p.day=? AND (r.status='committed' OR r.commit_attempted=1)",
+                (str(day),),
+            )
+        }
         if release and not release["draft"]:
             if pointer is None:
                 raise ValueError(
@@ -293,7 +541,7 @@ def publish_revision(
                 if (
                     row["status"] == "committed"
                     and later
-                    and _matches(release, pointer[0], _manifest_asset(later))
+                    and _matches(release, pointer[0], _manifest_asset(db, later))
                 ):
                     return {
                         "day": str(day),
@@ -308,13 +556,15 @@ def publish_revision(
             ).fetchone()
             if (
                 current is None
-                or not current["journal_json"]
-                or not _matches(release, pointer[0], _manifest_asset(current))
+                or not _matches(release, pointer[0], _manifest_asset(db, current))
             ):
                 raise ValueError("unknown public manifest pointer; fail closed")
+            current_root = github.ledger_root(db, day, current)
             protected.update(
                 _expected(
-                    json.loads(current["manifest_json"]), _manifest_asset(current)
+                    github.ledger_manifest(db, day, current, current_root),
+                    _manifest_asset(db, current),
+                    _manifest_shards(current_root),
                 )
             )
         already_public = _matches(release, revision, asset)
@@ -332,6 +582,35 @@ def publish_revision(
         for name, record in expected.items():
             remaining_seconds(deadline)
             remote = assets.get(name)
+            if remote is not None and remote.get("state") == "starter":
+                if (
+                    row["status"] == "committed"
+                    or already_public
+                    or name in protected
+                    or name not in own
+                ):
+                    raise ValueError(
+                        f"incomplete immutable release asset: {name}"
+                    )
+                if not release["draft"]:
+                    observed = github.release(day)
+                    if observed is None or observed["draft"] or _pointer(observed) != pointer:
+                        raise ValueError(
+                            "public pointer changed before draft asset repair"
+                        )
+                # A prior interrupted upload can leave a named but unreadable
+                # `starter` asset. Replace it only when the public pointer does
+                # not reference it and this revision owns the uncommitted name.
+                github.upload(
+                    release,
+                    bundle_path(config, day, revision) / record["path"],
+                    clobber=True,
+                )
+                release = github.release(day)
+                assets = {a["name"]: a for a in release["assets"]}
+                remote = assets.get(name)
+                if remote is None or remote.get("state") != "uploaded":
+                    raise ValueError(f"draft asset repair did not complete: {name}")
             if remote is None:
                 if already_public or name in protected or name not in own:
                     raise ValueError(f"referenced asset missing: {name}")
@@ -387,13 +666,13 @@ def publish_revision(
             verify_journal(bundle_path(config, day, revision), journal, deadline)
             body = (
                 f"Active revision: {revision}, {asset['name']}, sha256 {asset['sha256']}\n"
-                f"Ticks: {'full day' if manifest['trades']['full_day_complete'] else 'incomplete/provisional'}; "
-                f"depth: {manifest['depth']['status']} (received_ns; trades use exchange time)."
+                f"Ticks: {'full day' if logical_manifest['trades']['full_day_complete'] else 'incomplete/provisional'}; "
+                f"depth: {logical_manifest['depth']['status']} (received_ns; trades use exchange time)."
             )
-            if "ohlcv" in manifest:
-                body += f"\nOHLCV: {manifest['ohlcv']['status']}; historical snapshot at {manifest['ohlcv']['latest_snapshot']['snapshot_at_ns']} ns; see interval coverage."
-            if "market" in manifest:
-                for name, coverage in manifest["market"]["latest_snapshot"][
+            if "ohlcv" in logical_manifest:
+                body += f"\nOHLCV: {logical_manifest['ohlcv']['status']}; historical snapshot at {logical_manifest['ohlcv']['latest_snapshot']['snapshot_at_ns']} ns; see interval coverage."
+            if "market" in logical_manifest:
+                for name, coverage in logical_manifest["market"]["latest_snapshot"][
                     "datasets"
                 ].items():
                     body += f"\n{name}: {'complete returned pagination/snapshot' if coverage['complete'] else 'partial; scheduled continuation'}; see market coverage."
@@ -434,6 +713,43 @@ def publish_revision(
         db.close()
 
 
+def _remove_uploaded_snapshot_caches(config, request, removed):
+    """Remove upload-backed page envelopes and now-disabled market copies."""
+    root = config.data_dir.resolve()
+
+    def remove(entry, *, page_only=False):
+        relative = Path(entry["path"])
+        if relative.is_absolute() or ".." in relative.parts:
+            raise ValueError("unsafe uploaded snapshot path during pruning")
+        path = (config.data_dir / relative).resolve()
+        path.relative_to(root)
+        if not path.is_file():
+            return
+        if page_only and not (path.name.startswith("page-") and path.suffix == ".json"):
+            return
+        path.unlink()
+        removed.append(path)
+
+    ohlcv = request.get("ohlcv_report") or {}
+    for entry in ohlcv.get("files", []):
+        relative = Path(entry["path"])
+        if relative.parts[:3] == ("state", "ohlcv", "queries"):
+            remove(entry, page_only=True)
+
+    market = request.get("market_report") or {}
+    for entry in market.get("files", []):
+        group = entry.get("dataset")
+        if group not in {"funding", "ticker", "metadata", "ohlcv_extra"}:
+            raise ValueError("unknown market dataset during pruning")
+        relative = Path(entry["path"])
+        if group not in config.datasets:
+            # These exact source files are frozen into a remotely verified
+            # revision, and their datasets are no longer collected locally.
+            remove(entry)
+        elif relative.parts[:3] == ("state", "market", "pages"):
+            remove(entry, page_only=True)
+
+
 def prune_verified(
     config: Config, now: datetime, *, deadline=None, github=None
 ) -> list:
@@ -456,7 +772,7 @@ def prune_verified(
         for unfinished in db.execute(
             "SELECT request_json FROM revisions WHERE status!='committed'"
         ):
-            request = json.loads(unfinished[0])
+            request = decode_ledger_json(unfinished[0])
             protected_trade_directories.update(
                 Path(s["path"]).resolve().parent
                 for s in request["trade_report"]["instruments"].values()
@@ -472,7 +788,7 @@ def prune_verified(
                     (str(day),),
                 ).fetchone()
                 if not _matches(
-                    github.release(day), latest["revision"], _manifest_asset(latest)
+                    github.release(day), latest["revision"], _manifest_asset(db, latest)
                 ):
                     raise ValueError("prune requires verified public manifest pointer")
                 validated.add(day)
@@ -481,7 +797,7 @@ def prune_verified(
                 (str(day), revision),
             ).fetchone():
                 continue
-            manifest = json.loads(row["manifest_json"])
+            manifest = github.ledger_manifest(db, day, row)
             identities = {
                 r[0]
                 for r in db.execute(
@@ -517,13 +833,30 @@ def prune_verified(
                 if path.exists():
                     path.unlink()
                     removed.append(path)
+            request = decode_ledger_json(row["request_json"])
+            _remove_uploaded_snapshot_caches(config, request, removed)
+            request_payload = encode_ledger_json(_pruned_request(request))
             bundle = bundle_path(config, day, revision)
             if bundle.exists():
                 shutil.rmtree(bundle)
                 removed.append(bundle)
             with db:
                 db.execute(
-                    "UPDATE revisions SET pruned=1 WHERE day=? AND revision=?",
+                    "UPDATE revisions SET pruned=1,request_json=?,manifest_json=NULL,"
+                    "manifest_summary_json=?,journal_json=NULL "
+                    "WHERE day=? AND revision=?",
+                    (
+                        request_payload,
+                        json.dumps(manifest_summary(manifest), sort_keys=True),
+                        str(day),
+                        revision,
+                    ),
+                )
+                # The verified release now holds the immutable manifest bytes.
+                # Keep only the small summary locally; roots and shards can be
+                # recovered from the release using the asset records in parts.
+                db.execute(
+                    "DELETE FROM manifest_shards WHERE day=? AND revision=?",
                     (str(day), revision),
                 )
         return removed

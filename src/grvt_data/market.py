@@ -420,17 +420,21 @@ def collect_market(api, root, day, names, *, end_ns=None, deadline=None):
     stop = time.monotonic() + budget
     snapshot_day = datetime.now(UTC).date().isoformat()
     failures, fetched, processed = {}, Counter(), Counter()
-    plan = [("metadata", route, None) for route in GLOBALS]
-    plan += [
-        (group, route, n)
-        for n in names
-        for group, route in (
-            ("metadata", "margin_rules"),
-            ("ticker", "ticker"),
-            ("ticker", "mini"),
-        )
-    ]
-    snapshots = {"metadata": [], "ticker": []}
+    datasets = set(config.datasets)
+    need_metadata = "metadata" in datasets or "funding" in datasets
+    plan = [("metadata", route, None) for route in GLOBALS] if need_metadata else []
+    for instrument in names:
+        if "metadata" in datasets:
+            plan.append(("metadata", "margin_rules", instrument))
+        if "ticker" in datasets:
+            plan.extend(
+                ("ticker", route, instrument) for route in ("ticker", "mini")
+            )
+    snapshots = {
+        group: []
+        for group in ("metadata", "ticker")
+        if group in datasets or (group == "metadata" and "funding" in datasets)
+    }
     original_deadline = getattr(api, "deadline", None)
     api.deadline = min(stop, deadline) if deadline is not None else stop
     try:
@@ -468,7 +472,7 @@ def collect_market(api, root, day, names, *, end_ns=None, deadline=None):
             n
             for n in names
             if kinds.get(n, "PERPETUAL") in ("PERPETUAL", "STABLE_PERP")
-        ]
+        ] if "funding" in datasets else []
         series = _specs(names, funding_names)
         schedule_path = root / "state/market/schedule.json"
         schedule = _load(schedule_path, {})
@@ -476,6 +480,8 @@ def collect_market(api, root, day, names, *, end_ns=None, deadline=None):
         funding_quota = min(left, max(len(names), config.market_page_budget // 3))
         family_time_limits = []
         for group, quota in (("funding", funding_quota), ("ohlcv_extra", None)):
+            if group not in datasets:
+                continue
             # Request quotas alone cannot reserve candle time when deep native
             # funding history takes more calls than fit the entire stage.
             family_stop = stop
@@ -609,6 +615,8 @@ def collect_market(api, root, day, names, *, end_ns=None, deadline=None):
         "coverage_note": "Historical cursor exhaustion is not gap-free history; tickers/reference data are observed snapshots; no depth collection.",
     }
     for group in ("metadata", "ticker"):
+        if group not in datasets and not (group == "metadata" and "funding" in datasets):
+            continue
         planned = sum(1 for g, _, _ in plan if g == group)
         done = 0
         for g, route, instrument in plan:
@@ -643,6 +651,8 @@ def collect_market(api, root, day, names, *, end_ns=None, deadline=None):
             "snapshot_day": snapshot_day,
         }
     for group, specs in series.items():
+        if group not in datasets:
+            continue
         recent = historical = 0
         views = {}
         observed_min, observed_max = None, None
@@ -687,6 +697,8 @@ def collect_market(api, root, day, names, *, end_ns=None, deadline=None):
             else "closed candle open_time",
         }
     for group in GROUPS:
+        if group not in datasets:
+            continue
         roots = [root / group]
         if group in ("metadata", "ticker"):
             roots = [root / group / "snapshots" / snapshot_day]

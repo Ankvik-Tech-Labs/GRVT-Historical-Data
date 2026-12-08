@@ -1,6 +1,39 @@
 from datetime import date
 
-from grvt_data.storage import SegmentWriter, read_segment
+from grvt_data.archive import _finish_seal
+from grvt_data.storage import (
+    SegmentWriter,
+    decode_ledger_json,
+    encode_ledger_json,
+    publication_db,
+    read_segment,
+)
+
+
+def test_large_revision_payloads_fit_in_one_sqlite_row(tmp_path):
+    """A cumulative request, manifest and journal must not hit SQLite's row cap."""
+    payload = "daily-lineage" * 120_000
+    request = {"report": payload}
+    manifest = {"market": payload}
+    journal = {"assets": [], "lineage": payload}
+    db = publication_db(tmp_path)
+    try:
+        with db:
+            db.execute(
+                "INSERT INTO revisions(day,revision,status,request_json) VALUES (?,?,?,?)",
+                ("2026-11-15", 1, "sealing", encode_ledger_json(request)),
+            )
+        _finish_seal(db, date(2026, 11, 15), 1, manifest, journal)
+        row = db.execute(
+            "SELECT request_json,manifest_json,journal_json FROM revisions"
+        ).fetchone()
+        assert sum(len(row[key]) for key in ("request_json", "manifest_json", "journal_json")) < 100_000
+        assert decode_ledger_json(row["request_json"]) == request
+        assert decode_ledger_json(row["manifest_json"]) == manifest
+        assert decode_ledger_json(row["journal_json"]) == journal
+        assert decode_ledger_json('{"legacy":true}') == {"legacy": True}
+    finally:
+        db.close()
 
 
 def test_recovery_records_truncated_tail(tmp_path):
@@ -224,3 +257,30 @@ def test_recovery_uses_per_instrument_normalized_bounds_not_peer_raw_or_control(
     assert outage["instrument_outages"]["AAOI"]["start_received_ns"] == 10
     assert outage["instrument_outages"]["AAOI"]["start_receipt_index"] == 3
     assert outage["discarded_bytes"] == 6
+
+
+def test_reclaim_ledger_space_vacuums_only_past_threshold(tmp_path):
+    from grvt_data.config import Config
+    from grvt_data.storage import publication_db, reclaim_ledger_space
+
+    config = Config(data_dir=tmp_path)
+    db = publication_db(config)
+    with db:
+        db.execute("CREATE TABLE filler(blob BLOB)")
+        db.executemany(
+            "INSERT INTO filler VALUES (?)", [(b"x" * 100_000,) for _ in range(100)]
+        )
+    with db:
+        db.execute("DELETE FROM filler")
+    db.close()
+    path = tmp_path / "state" / "publication.sqlite"
+    before = path.stat().st_size
+    # Below threshold: untouched.
+    assert reclaim_ledger_space(config, min_reclaim_bytes=10**12) == 0
+    assert path.stat().st_size == before
+    reclaimed = reclaim_ledger_space(config, min_reclaim_bytes=1)
+    assert reclaimed > 5_000_000
+    assert path.stat().st_size < before - 5_000_000
+    check = publication_db(config)
+    assert check.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    check.close()

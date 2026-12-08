@@ -8,8 +8,9 @@ from test_archive import DAY, report, segment
 
 from grvt_data.archive import seal_revision
 from grvt_data.config import Config
-from grvt_data.publish import GitHub, prune_verified, publish_revision
-from grvt_data.storage import publication_db
+from grvt_data.manifest import read_ledger_manifest
+from grvt_data.publish import GitHub, _manifest_asset, prune_verified, publish_revision
+from grvt_data.storage import decode_ledger_json, publication_db
 
 
 class Crash(BaseException):
@@ -86,6 +87,21 @@ class FakeGitHub:
     def release(self, day):
         self.calls.append(("read",))
         return copy.deepcopy(self.state)
+
+    def _load_json_asset(self, record):
+        asset = next(a for a in self.state["assets"] if a["name"] == record["name"])
+        return json.loads(self.bytes[asset["id"]])
+
+    def ledger_root(self, db, day, row):
+        if row["manifest_json"]:
+            return decode_ledger_json(row["manifest_json"])
+        return self._load_json_asset(_manifest_asset(db, row))
+
+    def ledger_manifest(self, db, day, row, root=None):
+        root = root if root is not None else self.ledger_root(db, day, row)
+        return read_ledger_manifest(
+            db, day, row["revision"], root, payload_loader=self._load_json_asset
+        )
 
     def create(self, day):
         self.calls.append(("create",))
@@ -415,6 +431,112 @@ def test_stream_hash_without_digest_has_no_second_copy(tmp_path, monkeypatch):
         == hashlib.sha256(payload).hexdigest()
     )
     assert not list(tmp_path.iterdir())
+
+
+def test_sharded_root_and_all_shards_are_verified_before_public_pointer(
+    tmp_path, monkeypatch
+):
+    from grvt_data import archive, manifest
+
+    monkeypatch.setattr(manifest, "ROOT_LIMIT", 16_384)
+    monkeypatch.setattr(manifest, "SHARD_LIMIT", 4_096)
+    config = Config(data_dir=tmp_path)
+    segment(config)
+    payload = [
+        {"index": index, "detail": "market-history" * 16} for index in range(600)
+    ]
+    archive.seal_revision(config, DAY, report(diagnostic_samples=payload))
+    gh = FakeGitHub(config)
+    journal = json.loads(
+        (tmp_path / "staging" / str(DAY) / "rev01" / "journal.json").read_text()
+    )
+    root = json.loads(
+        (tmp_path / "staging" / str(DAY) / "rev01" / "manifest-rev01.json").read_text()
+    )
+    assert root["shards"]
+    expected = {asset["name"] for asset in journal["assets"]}
+    assert publish_revision(config, DAY, 1, github=gh)["status"] == "committed"
+    assert {call[1] for call in gh.calls if call[0] == "upload"} == expected
+    assert {call[1] for call in gh.calls if call[0] == "verify"} == expected
+    assert "manifest-rev01.json" in gh.state["body"]
+
+
+def test_corrupt_manifest_shard_fails_before_release_mutation(tmp_path, monkeypatch):
+    from grvt_data import archive, manifest
+
+    monkeypatch.setattr(manifest, "ROOT_LIMIT", 16_384)
+    monkeypatch.setattr(manifest, "SHARD_LIMIT", 4_096)
+    config = Config(data_dir=tmp_path)
+    archive.seal_revision(
+        config,
+        DAY,
+        report(diagnostic_samples=[{"index": i, "detail": "lineage" * 16} for i in range(600)]),
+    )
+    bundle = tmp_path / "staging" / str(DAY) / "rev01"
+    root = json.loads((bundle / "manifest-rev01.json").read_text())
+    (bundle / root["shards"][0]["path"]).write_text("corrupt")
+    gh = FakeGitHub(config)
+    with pytest.raises(ValueError, match="sealed byte mismatch"):
+        publish_revision(config, DAY, 1, github=gh)
+    assert gh.state is None
+
+
+def test_asset_stream_retries_transient_failure_with_sanitized_diagnostics(
+    tmp_path, monkeypatch
+):
+    import subprocess
+    import sys
+
+    original = subprocess.Popen
+    calls = []
+    commands = [
+        "import sys;sys.stderr.write('HTTP 503 token=private gho_" + "x" * 30
+        + " https://api.example.test/path?secret=private\\n');sys.exit(1)",
+        "import sys;sys.stdout.buffer.write(b'verified-stream')",
+    ]
+
+    def popen(args, **kwargs):
+        script = commands[len(calls)]
+        calls.append(args)
+        return original([sys.executable, "-c", script], **kwargs)
+
+    monkeypatch.setattr("grvt_data.publish.subprocess.Popen", popen)
+    asset = {"id": 73, "name": "market-asset.tar.gz"}
+    assert GitHub(Config(data_dir=tmp_path)).hash(asset) == hashlib.sha256(
+        b"verified-stream"
+    ).hexdigest()
+    assert len(calls) == 2
+
+
+def test_asset_stream_failure_reports_safe_bounded_context_without_retry(
+    tmp_path, monkeypatch
+):
+    import subprocess
+    import sys
+
+    original = subprocess.Popen
+    calls = []
+    stderr_text = "HTTP 401 Authorization: Bearer private-token " + "x" * 10000
+    script = f"import sys;sys.stderr.write({stderr_text!r});sys.exit(1)"
+
+    def popen(args, **kwargs):
+        calls.append(args)
+        return original(
+            [sys.executable, "-c", script],
+            **kwargs,
+        )
+
+    monkeypatch.setattr("grvt_data.publish.subprocess.Popen", popen)
+    with pytest.raises(RuntimeError) as error:
+        GitHub(Config(data_dir=tmp_path)).hash(
+            {"id": 88, "name": "sensitive\nasset-name"}
+        )
+    message = str(error.value)
+    assert len(calls) == 1
+    assert "id=88" in message and "name=sensitiveasset-name" in message
+    assert "exit=1" in message and "retryable=false" in message
+    assert "private-token" not in message and "x" * 1000 not in message
+    assert len(message) < 700
 
 
 def test_publisher_checks_sealed_local_bytes_before_remote_mutation(sealed):

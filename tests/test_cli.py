@@ -356,6 +356,7 @@ def seal(*args, **kw):
     Path({str(pid_path)!r}).write_text(str(child.pid))
     while True: pass
 cli.seal_revision = seal
+cli.ObservedGitHub.release = lambda self, day: None  # no release yet: headroom OK
 """,
     )
     original = cli.supervise_date
@@ -551,9 +552,16 @@ def test_status_local_only_heartbeat_quiet_books_disk_and_release_counts(
     assert snapshot["releases"][0]["asset_count"] == 14
     assert snapshot["retry_queue"]["oldest_age_seconds"] >= 100
     assert not (tmp_path / "state/status-health.json").exists()
-    cli.status(config, check=True)
+    checked = cli.status(config, check=True)
     assert (tmp_path / "state/status-health.json").exists()
-    assert len((tmp_path / "logs/status.log").read_text().splitlines()) == 1
+    lines = (tmp_path / "logs/status.log").read_text().splitlines()
+    assert len(lines) == 1
+    log_record = json.loads(lines[0])
+    assert log_record["observed_at_ns"] == checked["observed_at_ns"]
+    assert log_record["collector"]["live"] == checked["collector"]["live"]
+    assert log_record["disk"]["free_bytes"] == checked["disk"]["free_bytes"]
+    assert "date_runs" not in log_record
+    assert len(lines[0]) < 1024
 
 
 def test_status_critical_prune_skips_busy_lock_then_takes_same_lock(
@@ -717,7 +725,10 @@ def test_status_critical_cleanup_paths_are_json_safe_and_release_lock(
     assert snapshot["cleanup"] == expected
     assert json.loads((tmp_path / "state/status-health.json").read_text()) == snapshot
     log = tmp_path / "logs/status.log"
-    assert [json.loads(line) for line in log.read_text().splitlines()] == [snapshot]
+    first_record = json.loads(log.read_text().splitlines()[0])
+    assert first_record["observed_at_ns"] == snapshot["observed_at_ns"]
+    assert first_record["cleanup"] == expected
+    assert "date_runs" not in first_record
     with cli.publication_lock(config, 0) as fd:
         assert fd is not None
     assert cli.main(["status", "--check", "--data-dir", str(tmp_path)]) == 0
@@ -725,6 +736,8 @@ def test_status_critical_cleanup_paths_are_json_safe_and_release_lock(
     assert persisted["cleanup"] == expected
     lines = [json.loads(line) for line in log.read_text().splitlines()]
     assert len(lines) == 2
-    assert lines[-1] == persisted
+    assert lines[-1]["observed_at_ns"] == persisted["observed_at_ns"]
+    assert lines[-1]["cleanup"] == expected
+    assert "date_runs" not in lines[-1]
     with cli.publication_lock(config, 0) as fd:
         assert fd is not None

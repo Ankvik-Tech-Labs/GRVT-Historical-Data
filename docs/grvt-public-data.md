@@ -100,7 +100,25 @@ The existing trades/OHLCV parts remain included. Source paths, sizes, hashes,
 coverage clocks and exact query evidence are frozen before sealing is journaled;
 resuming a revision never rereads later mutable canonical corrections. Every new
 asset is remotely hash-verified before the public/non-draft release body points
-to its manifest. Previous assets are not overwritten. The repository is public; published GitHub release assets are anonymously downloadable.
+to its manifest. Previous assets are not overwritten. The repository is public;
+published GitHub release assets are anonymously downloadable.
+
+Manifest compatibility: legacy v1 manifests are a flat JSON object. If a
+cumulative manifest exceeds the per-asset ceiling, the release pointer still
+names `manifest-revNN.json`, which becomes a v2 root index. Its `format` is
+`grvt-cumulative-manifest-sharded-v1`; `manifest` contains the logical fields
+and `$grvt_sharded_v1` markers, while `shards` lists each immutable shard asset
+with its name, relative path, size, SHA-256, section path and ordinal. Download
+each listed shard from the same dated release, verify its exact byte size and
+SHA-256 before parsing, then expand the marker at the recorded section path by
+joining shard `entries` in `start` order. Object shards contain `[key, value]`
+pairs; array shards contain values. The root itself is also covered by the
+release body's SHA-256. Do not assume every manifest has flat `depth.assets` or
+`trades.assets` arrays. The repository's
+`grvt_data.manifest.read_manifest_file()` accepts both v1 and v2 local files and
+verifies the v2 shard set. No local automated downstream consumer of the flat
+release shape was found in the companion strategy checkout; external consumers
+must upgrade their reader before using a v2 pointer.
 
 Verified transient staging and eligible tick pages are pruned after publication;
 canonical files, market raw pages and progress remain local. Raw evidence is

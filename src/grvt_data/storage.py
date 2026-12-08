@@ -1,5 +1,6 @@
 """Durable replace-on-success state and typed Parquet writes."""
 
+import base64
 import json
 import os
 import shutil
@@ -17,6 +18,27 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from .config import Config
+
+_COMPRESSED_LEDGER_PREFIX = "zlib-json-v1:"
+MAX_PUBLICATION_LEDGER_BYTES = 16_000_000_000
+
+
+def encode_ledger_json(value: dict, *, threshold: int = 1_000_000) -> str | bytes:
+    """Compress large ledger records directly into SQLite BLOBs."""
+    raw = json.dumps(value, sort_keys=True)
+    if len(raw) < threshold:
+        return raw
+    return zlib.compress(raw.encode("utf-8"), level=6)
+
+
+def decode_ledger_json(value: str | bytes) -> dict:
+    """Read plain JSON, historical base64 text, and compressed BLOBs."""
+    if isinstance(value, bytes):
+        return json.loads(zlib.decompress(value))
+    if value.startswith(_COMPRESSED_LEDGER_PREFIX):
+        compressed = base64.b64decode(value[len(_COMPRESSED_LEDGER_PREFIX) :], validate=True)
+        return json.loads(zlib.decompress(compressed))
+    return json.loads(value)
 
 TRADE_SCHEMA = pa.schema(
     [
@@ -467,6 +489,33 @@ def write_pause(data_dir: Path, reason: str) -> dict:
 
 # Publication helpers deliberately take no global lock. The CLI owns exclusion
 # across its parent and inherited worker descriptors.
+def reclaim_ledger_space(config_or_data_dir, *, min_reclaim_bytes=1024**3):
+    """VACUUM the publication ledger when deletes left enough free pages.
+
+    Pruning committed revisions deletes their large manifest-shard rows, but
+    SQLite keeps the pages until VACUUM. Caller must hold the publication lock.
+    Returns the number of bytes the file shrank by (0 when skipped).
+    """
+    root = Path(getattr(config_or_data_dir, "data_dir", config_or_data_dir))
+    path = root / "state" / "publication.sqlite"
+    db = publication_db(config_or_data_dir)
+    try:
+        free_pages = db.execute("PRAGMA freelist_count").fetchone()[0]
+        page_size = db.execute("PRAGMA page_size").fetchone()[0]
+        if free_pages * page_size < min_reclaim_bytes:
+            return 0
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        before = path.stat().st_size
+        # VACUUM rewrites the database through a temporary copy.
+        if shutil.disk_usage(path.parent).free < 2 * before:
+            return 0
+        db.execute("VACUUM")
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        return max(0, before - path.stat().st_size)
+    finally:
+        db.close()
+
+
 def publication_db(config_or_data_dir):
     """Open the single WAL/FULL publication ledger (caller closes connection)."""
     import sqlite3
@@ -479,11 +528,23 @@ def publication_db(config_or_data_dir):
     db.execute("PRAGMA journal_mode=WAL")
     db.execute("PRAGMA synchronous=FULL")
     db.execute("PRAGMA foreign_keys=ON")
+    page_size = db.execute("PRAGMA page_size").fetchone()[0]
+    max_pages = MAX_PUBLICATION_LEDGER_BYTES // page_size
+    current_pages = db.execute(
+        f"PRAGMA max_page_count={max_pages}"
+    ).fetchone()[0]
+    if current_pages > max_pages:
+        db.close()
+        raise OSError(
+            "publication ledger exceeds its 16 GB safety limit; compact it "
+            "before writing"
+        )
     db.executescript("""
         CREATE TABLE IF NOT EXISTS revisions (
             day TEXT NOT NULL, revision INTEGER NOT NULL,
             status TEXT NOT NULL CHECK(status IN ('sealing','sealed','committed')),
-            request_json TEXT NOT NULL, manifest_json TEXT, journal_json TEXT,
+            request_json TEXT NOT NULL, manifest_json TEXT,
+            manifest_summary_json TEXT, journal_json TEXT,
             remote_verified INTEGER NOT NULL DEFAULT 0,
             commit_attempted INTEGER NOT NULL DEFAULT 0,
             pruned INTEGER NOT NULL DEFAULT 0,
@@ -502,6 +563,12 @@ def publication_db(config_or_data_dir):
             PRIMARY KEY(day,revision,name),
             FOREIGN KEY(day,revision) REFERENCES revisions(day,revision)
         );
+        CREATE TABLE IF NOT EXISTS manifest_shards (
+            day TEXT NOT NULL, revision INTEGER NOT NULL, name TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            PRIMARY KEY(day,revision,name),
+            FOREIGN KEY(day,revision) REFERENCES revisions(day,revision)
+        );
         CREATE TABLE IF NOT EXISTS per_date_runs (
             day TEXT NOT NULL, attempt_id INTEGER NOT NULL,
             status TEXT NOT NULL CHECK(status IN
@@ -516,6 +583,13 @@ def publication_db(config_or_data_dir):
         with db:
             db.execute(
                 "ALTER TABLE revisions ADD COLUMN commit_attempted INTEGER NOT NULL DEFAULT 0"
+            )
+    if "manifest_summary_json" not in {
+        row[1] for row in db.execute("PRAGMA table_info(revisions)")
+    }:
+        with db:
+            db.execute(
+                "ALTER TABLE revisions ADD COLUMN manifest_summary_json TEXT"
             )
     return db
 

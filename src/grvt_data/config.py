@@ -6,7 +6,15 @@ from pathlib import Path
 
 Instrument = dict[str, object]
 Trade = dict[str, object]
-PUBLIC_DATASETS = ("trades", "ohlcv", "funding", "ticker", "metadata", "ohlcv_extra")
+PUBLIC_DATASETS = ("trades", "ohlcv", "ohlcv_extra")
+LEGACY_PUBLIC_DATASETS = (
+    "trades",
+    "ohlcv",
+    "funding",
+    "ticker",
+    "metadata",
+    "ohlcv_extra",
+)
 
 
 @dataclass(frozen=True)
@@ -37,18 +45,38 @@ class Config:
     market_page_budget: int = 2200
     market_budget_seconds: float = 1500.0
     datasets: tuple[str, ...] = ("trades", "depth")
+    # Guardrails against unbounded re-sealing of days that cannot complete.
+    # Older incomplete days are re-sealed at most once per backoff window and
+    # never once older than max_retry_age_days. Yesterday and unfinished
+    # (sealed but unpublished) revisions are exempt.
+    retry_backoff_seconds: float = 24 * 3600.0
+    max_retry_age_days: int = 45
+    # GRVT's own staging budget, independent of shared-disk free space. New
+    # revisions are not sealed while staging exceeds it; collected canonical
+    # data stays in place and is sealed once publication frees space.
+    staging_budget_bytes: int = 40 * 1024**3
+    # A revision is not staged when the day's release lacks this much asset
+    # headroom under release_asset_cap (it could never be published).
+    release_headroom_assets: int = 150
 
     def __post_init__(self):
         # JSON worker payloads contain lists; normalize them at the boundary.
         object.__setattr__(self, "datasets", tuple(self.datasets))
+        if self.retry_backoff_seconds < 0 or self.max_retry_age_days < 1:
+            raise ValueError("retry backoff must be >= 0 and max age >= 1 day")
+        if self.staging_budget_bytes < 1024**3:
+            raise ValueError("staging_budget_bytes must be at least 1 GiB")
+        if not 0 <= self.release_headroom_assets < self.release_asset_cap:
+            raise ValueError("release_headroom_assets must be below release_asset_cap")
         if self.datasets not in (
             ("trades",),
             ("trades", "depth"),
             ("trades", "ohlcv"),
             PUBLIC_DATASETS,
+            LEGACY_PUBLIC_DATASETS,
         ):
             raise ValueError(
-                "datasets must be trades, trades,depth, trades,ohlcv or all public data"
+                "datasets must be trades, trades,depth, trades,ohlcv, trades,ohlcv,ohlcv_extra or all"
             )
 
         if (
@@ -62,7 +90,7 @@ class Config:
 
     @property
     def market_enabled(self):
-        return "funding" in self.datasets
+        return bool({"funding", "ohlcv_extra"}.intersection(self.datasets))
 
     @property
     def ohlcv_enabled(self):

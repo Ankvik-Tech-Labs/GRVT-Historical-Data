@@ -122,6 +122,116 @@ def test_sealed_resume_checks_bytes_and_never_rebuilds(tmp_path):
         resume_revision(config, DAY, 1)
 
 
+def test_sharded_manifest_round_trip_and_ledger_resume(tmp_path, monkeypatch):
+    from grvt_data import archive, manifest
+    from grvt_data.manifest import read_manifest_file
+
+    monkeypatch.setattr(manifest, "ROOT_LIMIT", 16_384)
+    monkeypatch.setattr(manifest, "SHARD_LIMIT", 4_096)
+    config = Config(data_dir=tmp_path)
+    large_report = report(
+        diagnostic_samples=[
+            {"index": index, "detail": "coverage" * 20} for index in range(600)
+        ]
+    )
+    bundle = seal_revision(config, DAY, large_report)
+    path = bundle / "manifest-rev01.json"
+    root = json.loads(path.read_text())
+    assert root["format"] == manifest.FORMAT
+    assert path.stat().st_size <= manifest.ROOT_LIMIT
+    assert root["shards"]
+    assert all(
+        (bundle / row["path"]).stat().st_size <= manifest.SHARD_LIMIT
+        for row in root["shards"]
+    )
+    restored = read_manifest_file(path)
+    assert restored["trades"]["latest_report"]["diagnostic_samples"] == large_report[
+        "diagnostic_samples"
+    ]
+    prior_trade_assets = restored["trades"]["assets"]
+    with archive.publication_db(config) as db:
+        row = db.execute(
+            "SELECT manifest_json FROM revisions WHERE day=? AND revision=1",
+            (str(DAY),),
+        ).fetchone()
+        assert archive.manifest_io.read_ledger_manifest(db, DAY, 1, row[0]) == restored
+        assert db.execute(
+            "SELECT count(*) FROM manifest_shards WHERE day=? AND revision=1", (str(DAY),)
+        ).fetchone()[0] == len(root["shards"])
+    assert archive.resume_revision(config, DAY, 1) == bundle
+    committed(config)
+    import shutil
+
+    shutil.rmtree(bundle)
+    second = seal_revision(config, DAY, report())
+    second_root = json.loads((second / "manifest-rev02.json").read_text())
+    if second_root.get("format") == manifest.FORMAT:
+        second_manifest = read_manifest_file(second / "manifest-rev02.json")
+    else:
+        second_manifest = second_root
+    assert all(
+        asset in second_manifest["trades"]["assets"] for asset in prior_trade_assets
+    )
+
+
+def test_sharded_manifest_restore_fails_closed_on_missing_or_corrupt_shard(tmp_path):
+    from grvt_data.manifest import read_manifest_file, shard_manifest
+
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    manifest = {"trades": {"samples": ["sample-" + str(i) * 40 for i in range(3000)]}}
+    root_path = bundle / "manifest-rev01.json"
+    _root, shards, _, sharded = shard_manifest(
+        bundle, root_path, manifest, DAY, 1, root_limit=100_000, shard_limit=4096
+    )
+    assert sharded and shards
+    assert read_manifest_file(root_path) == manifest
+    shard_path = bundle / shards[0]["path"]
+    shard_path.unlink()
+    with pytest.raises(FileNotFoundError):
+        read_manifest_file(root_path)
+    shard_path.write_text("corrupt")
+    with pytest.raises(ValueError, match="verification failed"):
+        read_manifest_file(root_path)
+
+
+def test_sharded_manifest_recovers_after_journal_before_ledger(tmp_path, monkeypatch):
+    from grvt_data import archive, manifest
+
+    monkeypatch.setattr(manifest, "ROOT_LIMIT", 16_384)
+    monkeypatch.setattr(manifest, "SHARD_LIMIT", 4_096)
+    config = Config(data_dir=tmp_path)
+    original_finish = archive._finish_seal
+
+    def crash_after_journal(*args, **kwargs):
+        raise RuntimeError("simulated post-journal crash")
+
+    monkeypatch.setattr(archive, "_finish_seal", crash_after_journal)
+    with pytest.raises(RuntimeError, match="post-journal"):
+        seal_revision(
+            config,
+            DAY,
+            report(diagnostic_samples=[{"index": i, "detail": "recover" * 16} for i in range(600)]),
+        )
+    monkeypatch.setattr(archive, "_finish_seal", original_finish)
+    bundle = archive.resume_revision(config, DAY, 1)
+    root = json.loads((bundle / "manifest-rev01.json").read_text())
+    with archive.publication_db(config) as db:
+        count = db.execute(
+            "SELECT count(*) FROM manifest_shards WHERE day=? AND revision=1", (str(DAY),)
+        ).fetchone()[0]
+    assert root["shards"] and count == len(root["shards"])
+
+
+def test_flat_legacy_manifest_reader_is_unchanged(tmp_path):
+    from grvt_data.manifest import read_manifest_file
+
+    path = tmp_path / "manifest-rev01.json"
+    value = {"schema_version": 1, "depth": {"assets": ["legacy"]}}
+    path.write_text(json.dumps(value))
+    assert read_manifest_file(path) == value
+
+
 def trade_report(config, day=DAY, end_ns=None):
     from grvt_data.storage import TRADE_SCHEMA, write_parquet_atomic
 
@@ -678,3 +788,102 @@ def test_sealing_resume_rejects_frozen_legacy_query_provenance(tmp_path, monkeyp
     monkeypatch.setattr(archive, "_parts", original)
     with pytest.raises(ValueError, match="query-start provenance"):
         resume_revision(config, DAY, 1)
+
+
+def test_unsupported_instrument_allows_full_day_complete(tmp_path):
+    from grvt_data.storage import TRADE_SCHEMA, write_parquet_atomic
+
+    config = Config(data_dir=tmp_path)
+    full = trade_report(config)
+    start, end = window_bounds(DAY)
+    path = tmp_path / "trades" / str(DAY) / "XAU_USDC_SFP" / f"{start}-{end}" / "trades.parquet"
+    write_parquet_atomic(path, [], TRADE_SCHEMA)
+    full["instruments"]["XAU_USDC_SFP"] = {
+        "instrument": "XAU_USDC_SFP",
+        "path": str(path),
+        "complete": True,
+        "unsupported": "HTTP 403: code 7725 stable funding",
+        "pagination_exhausted": True,
+        "start_ns": start,
+        "end_ns": end,
+        "rows": 0,
+        "pages": 0,
+        "error": None,
+    }
+    bundle = seal_revision(config, DAY, full)
+    manifest = json.loads((bundle / "manifest-rev01.json").read_text())
+    assert manifest["trades"]["full_day_complete"]
+    assert manifest["trades"]["instruments"]["XAU_USDC_SFP"]["unsupported"]
+
+
+def test_sealed_bundle_drops_unpacked_entries_but_stays_verifiable(tmp_path):
+    from grvt_data.archive import resume_revision
+
+    config = Config(data_dir=tmp_path)
+    bundle = seal_revision(config, DAY, trade_report(config))
+    # Published assets are the tar parts and manifests; the unpacked staging
+    # copy is only needed to build them.
+    assert not (bundle / "entries").exists()
+    assert (bundle / "journal.json").exists()
+    # Bundles sealed before this change still carry entries/; resuming a sealed
+    # revision verifies the journal and reclaims them.
+    (bundle / "entries" / "trades").mkdir(parents=True)
+    (bundle / "entries" / "trades" / "leftover.parquet").write_bytes(b"x")
+    assert resume_revision(config, DAY, 1) == bundle
+    assert not (bundle / "entries").exists()
+
+
+def _incomplete_committed_day(config, day):
+    from grvt_data.storage import finish_date_run, start_date_run
+
+    seal_revision(config, day, report(day, complete=False, failures={"X": "boom"}))
+    committed(config, day)
+    attempt = start_date_run(config, day)
+    finish_date_run(config, day, attempt, "completed", None)
+
+
+def test_incomplete_older_day_is_resealed_at_most_once_per_backoff(tmp_path):
+    from dataclasses import replace
+
+    config = Config(data_dir=tmp_path)
+    _incomplete_committed_day(config, DAY)
+    later = DAY + timedelta(days=5)
+    # Just attempted and published: backoff holds the day back.
+    assert DAY not in pending_dates(config, later)
+    # Once the backoff window has passed it is retried again.
+    assert DAY in pending_dates(replace(config, retry_backoff_seconds=0), later)
+    # Never re-sealed once it is older than the retry age limit.
+    assert DAY not in pending_dates(
+        replace(config, retry_backoff_seconds=0, max_retry_age_days=3), later
+    )
+
+
+def test_failed_attempt_and_yesterday_are_not_backed_off(tmp_path):
+    from grvt_data.storage import finish_date_run, start_date_run
+
+    config = Config(data_dir=tmp_path)
+    _incomplete_committed_day(config, DAY)
+    attempt = start_date_run(config, DAY)
+    finish_date_run(config, DAY, attempt, "failed", "transient")
+    assert DAY in pending_dates(config, DAY + timedelta(days=5))
+    other = DAY + timedelta(days=10)
+    _incomplete_committed_day(config, other)
+    assert other in pending_dates(config, other + timedelta(days=1))
+
+
+def test_staging_budget_blocks_new_revisions_but_keeps_inputs(tmp_path):
+    from dataclasses import replace
+
+    config = replace(Config(data_dir=tmp_path), staging_budget_bytes=1024**3)
+    filler = tmp_path / "staging" / "2026-10-01" / "rev01" / "big.tar.gz"
+    filler.parent.mkdir(parents=True)
+    with filler.open("wb") as f:
+        f.truncate(1024**3 + 1)  # sparse file: apparent size over budget
+    ticks = trade_report(config)
+    with pytest.raises(OSError, match="staging budget"):
+        seal_revision(config, DAY, ticks)
+    assert not (tmp_path / "staging" / str(DAY)).exists()
+    assert all(
+        __import__("pathlib").Path(s["path"]).exists()
+        for s in ticks["instruments"].values()
+    )
