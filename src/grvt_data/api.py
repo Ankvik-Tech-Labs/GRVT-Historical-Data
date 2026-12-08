@@ -19,6 +19,17 @@ class CursorRejected(APIError):
     pass
 
 
+class UnsupportedInstrument(APIError):
+    """The venue permanently refuses this endpoint for the instrument.
+
+    GRVT answers HTTP 403 code 7725 ("not supported for stable funding") for
+    stable-funding perpetuals (``*_USDC_SFP``). Retrying can never succeed.
+    """
+
+
+UNSUPPORTED_ENDPOINT_CODES = frozenset({7725})
+
+
 class GrvtAPI:
     def __init__(
         self,
@@ -99,6 +110,17 @@ class GrvtAPI:
                             and "cursor" in message.lower()
                         ):
                             raise CursorRejected(message)
+                        try:
+                            code = json.loads(body).get("code")
+                        except (ValueError, AttributeError):
+                            code = None
+                        if (
+                            response.status_code == 403
+                            and code in UNSUPPORTED_ENDPOINT_CODES
+                        ):
+                            raise UnsupportedInstrument(
+                                f"HTTP {response.status_code}: {message}"
+                            )
                         raise APIError(f"HTTP {response.status_code}: {message}")
                     result = json.loads(body)
                     unwrapped = {

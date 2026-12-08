@@ -761,3 +761,54 @@ def test_malformed_retry_after_http_date_falls_back_to_backoff(tmp_path, monkeyp
     assert count == 2
     assert 1 in sleeps
     api.close()
+
+
+def test_stable_funding_403_is_classified_unsupported(monkeypatch):
+    import httpx
+
+    from grvt_data.api import GrvtAPI, UnsupportedInstrument
+
+    body = {
+        "code": 7725,
+        "message": "This endpoint is not supported for stable funding.",
+        "status": 403,
+    }
+    api = GrvtAPI(
+        client=httpx.Client(
+            transport=httpx.MockTransport(lambda request: httpx.Response(403, json=body))
+        )
+    )
+    with pytest.raises(UnsupportedInstrument):
+        list(api.trade_pages("XAU_USDC_SFP", START, END))
+
+
+def test_unsupported_instrument_is_terminal_and_does_not_block_day(tmp_path):
+    from grvt_data.api import UnsupportedInstrument
+
+    class MixedAPI(API):
+        def trade_pages(self, instrument, start_ns, end_ns, cursor=""):
+            if instrument == "XAU_USDC_SFP":
+                raise UnsupportedInstrument("HTTP 403: code 7725 stable funding")
+            yield from super().trade_pages(instrument, start_ns, end_ns, cursor)
+
+    result = download_trades(
+        MixedAPI({"": [{"result": [trade("a")], "next": ""}]}),
+        tmp_path,
+        DAY,
+        ["BTC_USDT_Perp", "XAU_USDC_SFP"],
+    )
+    sfp = result["instruments"]["XAU_USDC_SFP"]
+    assert result["complete"] and not result["failures"]
+    assert sfp["complete"] and sfp["pagination_exhausted"] and sfp["unsupported"]
+    assert sfp["rows"] == 0 and pq.read_table(sfp["path"]).num_rows == 0
+    # Unsupported instruments carry no query evidence and must not erase the
+    # provenance of the instruments that were actually queried.
+    assert result["query_provenance_complete"] is True
+    # Re-running is idempotent and still terminal.
+    again = download_trades(
+        MixedAPI({"": [{"result": [trade("a")], "next": ""}]}),
+        tmp_path,
+        DAY,
+        ["BTC_USDT_Perp", "XAU_USDC_SFP"],
+    )
+    assert again["complete"] and again["instruments"]["XAU_USDC_SFP"]["unsupported"]

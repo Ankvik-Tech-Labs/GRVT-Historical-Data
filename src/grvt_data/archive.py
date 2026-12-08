@@ -9,6 +9,7 @@ import gzip
 import hashlib
 import json
 import math
+import os
 import shutil
 import tarfile
 import time
@@ -17,9 +18,20 @@ from pathlib import Path
 
 import pyarrow as pa
 
+from . import manifest as manifest_io
 from .config import Config, remaining_seconds
+from .manifest import (
+    FORMAT as SHARDED_MANIFEST_FORMAT,
+)
+from .manifest import (
+    manifest_summary,
+    read_manifest_file_parts,
+    shard_manifest,
+)
 from .storage import (
     _atomic,
+    decode_ledger_json,
+    encode_ledger_json,
     publication_db,
     read_segment,
     write_json_atomic,
@@ -85,42 +97,81 @@ def pending_dates(config: Config, today: date) -> set[date]:
     """Pure local candidate discovery; remote reconciliation belongs in worker."""
     db = publication_db(config)
     try:
-        revisions = list(db.execute("SELECT * FROM revisions ORDER BY revision"))
-        attempted = {
-            date.fromisoformat(r[0])
-            for r in db.execute("SELECT DISTINCT day FROM per_date_runs")
-        }
-        reserved = {r[0] for r in db.execute("SELECT identity FROM segments")}
-        known_journals = {
-            json.dumps(j, sort_keys=True)
-            for row in revisions
-            for j in json.loads(row["request_json"]).get("recovery_journals", [])
-        }
+        # Manifest and journal payloads can each be hundreds of MB. Reading
+        # every full revision into this list exhausts SQLite's temporary store
+        # before candidate discovery can begin.
+        revisions = list(
+            db.execute(
+                "SELECT day,revision,status,remote_verified,manifest_summary_json "
+                "FROM revisions ORDER BY revision"
+            )
+        )
+        # Latest attempt per day: (started_at_ns, status).
+        last_attempt = {}
+        for r in db.execute(
+            "SELECT day,started_at_ns,status FROM per_date_runs ORDER BY started_at_ns"
+        ):
+            last_attempt[date.fromisoformat(r[0])] = (r[1], r[2])
+        attempted = set(last_attempt)
+        reserved = (
+            {r[0] for r in db.execute("SELECT identity FROM segments")}
+            if config.depth_enabled else set()
+        )
+        known_journals = set()
+        if config.depth_enabled:
+            for row in db.execute("SELECT request_json FROM revisions"):
+                known_journals.update(
+                    json.dumps(j, sort_keys=True)
+                    for j in decode_ledger_json(row[0]).get("recovery_journals", [])
+                )
+        latest = {}
+        for row in revisions:
+            latest[date.fromisoformat(row["day"])] = row
+        manifest_fields = {}
+        for day, row in latest.items():
+            if row["status"] != "committed":
+                continue
+            if row["manifest_summary_json"]:
+                summary = decode_ledger_json(row["manifest_summary_json"])
+            else:
+                payload = db.execute(
+                    "SELECT manifest_json FROM revisions WHERE day=? AND revision=?",
+                    (str(day), row["revision"]),
+                ).fetchone()[0]
+                summary = manifest_summary(decode_ledger_json(payload)) if payload else {}
+            if summary:
+                manifest_fields[day] = {
+                    "trades_complete": summary["trades_full_day_complete"],
+                    "ohlcv_status": summary.get("ohlcv_status"),
+                    "market_latest": summary.get("market_latest_snapshot", {}),
+                }
     finally:
         db.close()
     pending = {date.fromisoformat(s) for s in retry_queue(config)["dates"]}
-    known, latest = set(), {}
+    # Days that must be processed regardless of retry backoff: unpublished
+    # revisions and unsealed captured depth.
+    required = set()
+    known = set()
     for row in revisions:
         day = date.fromisoformat(row["day"])
         known.add(day)
-        latest[day] = row
         if row["status"] != "committed":
             pending.add(day)
+            required.add(day)
     if config.depth_enabled:
         for path in (config.data_dir / "raw" / "depth").glob("*/*.frames"):
             if str(path.relative_to(config.data_dir)) not in reserved:
                 pending.add(date.fromisoformat(path.parent.name))
+                required.add(date.fromisoformat(path.parent.name))
         for path in (config.data_dir / "state" / "outages").glob("*.json"):
             journal = json.loads(path.read_text())
             if json.dumps(journal, sort_keys=True) not in known_journals:
                 parent = Path(journal["segment"]).parent
                 if parent.parent == Path("raw/depth"):
                     pending.add(date.fromisoformat(parent.name))
-    for day, row in latest.items():
-        if (
-            row["manifest_json"]
-            and not json.loads(row["manifest_json"])["trades"]["full_day_complete"]
-        ):
+                    required.add(date.fromisoformat(parent.name))
+    for day, fields in manifest_fields.items():
+        if not fields["trades_complete"]:
             pending.add(day)
     for day in attempted:
         row = latest.get(day)
@@ -128,37 +179,45 @@ def pending_dates(config: Config, today: date) -> set[date]:
             row is not None
             and row["status"] == "committed"
             and row["remote_verified"]
-            and row["manifest_json"]
-            and json.loads(row["manifest_json"])["trades"]["full_day_complete"]
+            and manifest_fields.get(day, {}).get("trades_complete")
         )
         if not terminal:
             pending.add(day)
     yesterday = today - timedelta(days=1)
     if yesterday not in known | attempted:
         pending.add(yesterday)
-    if config.ohlcv_enabled:
-        row = latest.get(yesterday)
-        snapshot = (
-            json.loads(row["manifest_json"]).get("ohlcv", {})
-            if row and row["manifest_json"]
-            else {}
-        )
-        if snapshot.get("status") != "api-exhausted":
-            pending.add(yesterday)
+    if (
+        config.ohlcv_enabled
+        and manifest_fields.get(yesterday, {}).get("ohlcv_status") != "api-exhausted"
+    ):
+        pending.add(yesterday)
     if config.market_enabled:
-        row = latest.get(yesterday)
-        snapshot = (
-            json.loads(row["manifest_json"]).get("market", {})
-            if row and row["manifest_json"]
-            else {}
-        )
-        coverage = snapshot.get("latest_snapshot", {})
+        coverage = manifest_fields.get(yesterday, {}).get("market_latest", {})
         if (
             not coverage.get("complete")
             or coverage.get("candle_overlap_policy_version") != 1
         ):
             pending.add(yesterday)
-    return {d for d in pending if d < today}
+    required.add(yesterday)
+    now_ns = time.time_ns()
+    backoff_ns = int(config.retry_backoff_seconds * 1e9)
+
+    def retry_allowed(day):
+        # Re-sealing an already-published but incomplete older day costs a full
+        # revision. Bound it so a permanent upstream failure cannot snowball
+        # staging and release assets. Days without a published revision, and
+        # days whose last attempt crashed or failed, keep normal retries.
+        row = latest.get(day)
+        if row is None or row["status"] != "committed":
+            return True
+        if (today - day).days > config.max_retry_age_days:
+            return False
+        started, status = last_attempt.get(day, (None, None))
+        return status != "completed" or now_ns - started >= backoff_ns
+
+    return {
+        d for d in pending if d < today and (d in required or retry_allowed(d))
+    }
 
 
 def _validate_request(config, day, report, end_ns, allow_today):
@@ -199,7 +258,7 @@ def _validate_query_provenance(config, report, start, cutoff):
     relevant = [
         s
         for s in report["instruments"].values()
-        if s.get("pages", 0) or s.get("complete")
+        if not s.get("unsupported") and (s.get("pages", 0) or s.get("complete"))
     ]
     for state in relevant:
         started, grace = (
@@ -252,6 +311,18 @@ def _metadata(config, day, deadline):
     return {"discovery": discovery, "recovery_journals": journals}
 
 
+def staging_bytes(config) -> int:
+    """Apparent size of all unpublished revision bundles."""
+    total = 0
+    for directory, _, files in os.walk(config.data_dir / "staging"):
+        for name in files:
+            try:
+                total += os.lstat(os.path.join(directory, name)).st_size
+            except FileNotFoundError:
+                continue
+    return total
+
+
 def seal_revision(
     config: Config,
     day: date,
@@ -262,14 +333,37 @@ def seal_revision(
     deadline=None,
     ohlcv_report=None,
     market_report=None,
+    carry_forward_snapshots=False,
+    github=None,
 ) -> Path:
+    """Seal one revision of ``day``.
+
+    ``carry_forward_snapshots`` seals a trades-only revision: the OHLCV/market
+    snapshots are global (independent of the tick day), so a re-seal of an
+    older day keeps the cumulative manifest's existing snapshot reference
+    instead of freezing and re-packing the whole history again.
+    """
     receipt = _validate_request(config, day, trade_report, end_ns, allow_today)
-    if config.market_enabled and (market_report is None or ohlcv_report is None):
-        raise ValueError("all-public mode requires candle and market coverage reports")
+    if carry_forward_snapshots:
+        if ohlcv_report is not None or market_report is not None:
+            raise ValueError("carried-forward revision must not freeze snapshots")
+    elif config.market_enabled and (market_report is None or ohlcv_report is None):
+        raise ValueError("selected market datasets require candle and market reports")
+    staged = staging_bytes(config)
+    if staged > config.staging_budget_bytes:
+        # Collected canonical inputs stay in place; this day is sealed by a
+        # later run once publication and pruning bring staging back under.
+        raise OSError(
+            f"GRVT staging budget exceeded ({staged} > "
+            f"{config.staging_budget_bytes} bytes); not sealing {day}"
+        )
+    expected_market_datasets = set(config.datasets).intersection(
+        {"funding", "ticker", "metadata", "ohlcv_extra"}
+    )
     if market_report is not None and (
         market_report.get("cutoff_ns") != trade_report["end_ns"]
         or set(market_report.get("datasets", {}))
-        != {"funding", "ticker", "metadata", "ohlcv_extra"}
+        != expected_market_datasets
     ):
         raise ValueError("market report scope/window mismatch")
     if market_report is not None:
@@ -303,6 +397,8 @@ def seal_revision(
                 "part_bytes": config.archive_part_bytes,
                 **_metadata(config, day, deadline),
             }
+            if carry_forward_snapshots:
+                request["snapshots_carried_forward"] = True
             if ohlcv_report is not None:
                 bundle = bundle_path(config, day, revision)
                 frozen = []
@@ -361,7 +457,7 @@ def seal_revision(
                 request["market_entries"] = frozen
             db.execute(
                 "INSERT INTO revisions(day,revision,status,request_json) VALUES (?,?,?,?)",
-                (str(day), revision, "sealing", json.dumps(request, sort_keys=True)),
+                (str(day), revision, "sealing", encode_ledger_json(request)),
             )
             reserved = {r[0] for r in db.execute("SELECT identity FROM segments")}
             explicit = (
@@ -415,7 +511,7 @@ def seal_revision(
                 }
             ):
                 raise ValueError("receipt segment missing or outside target date")
-        return resume_revision(config, day, revision, deadline=deadline)
+        return resume_revision(config, day, revision, deadline=deadline, github=github)
     finally:
         db.close()
 
@@ -632,7 +728,7 @@ def _parts(config, db, day, revision, dataset, entries, bundle, cap, deadline):
             (str(day), revision, name),
         ).fetchone()
         if saved:
-            asset = json.loads(saved[0])
+            asset = decode_ledger_json(saved[0])
             if asset["entries"] != group:
                 raise ValueError("durable part inputs changed; refusing to mix builds")
             if not _valid(asset, bundle, deadline):
@@ -651,7 +747,7 @@ def _parts(config, db, day, revision, dataset, entries, bundle, cap, deadline):
             with db:
                 db.execute(
                     "INSERT INTO parts(day,revision,name,record_json) VALUES (?,?,?,?)",
-                    (str(day), revision, name, json.dumps(asset, sort_keys=True)),
+                    (str(day), revision, name, encode_ledger_json(asset)),
                 )
         result.append(asset)
     return result
@@ -661,9 +757,28 @@ def verify_journal(bundle, journal, deadline=None):
     for asset in journal["assets"]:
         if not _valid(asset, bundle, deadline):
             raise ValueError(f"sealed byte mismatch: {asset['path']}")
+    roots = [a for a in journal["assets"] if a.get("dataset") == "manifest"]
+    if len(roots) > 1:
+        raise ValueError("multiple cumulative manifest roots in journal")
+    if roots:
+        root_path = Path(bundle) / roots[0]["path"]
+        root = json.loads(root_path.read_text(encoding="utf-8"))
+        if root.get("format") == SHARDED_MANIFEST_FORMAT:
+            described = {row["name"]: row for row in root["shards"]}
+            journal_shards = {
+                row["name"]: row
+                for row in journal["assets"]
+                if row.get("dataset") == "manifest-shard"
+            }
+            if described != journal_shards:
+                raise ValueError("manifest root and journal shard sets differ")
+            read_manifest_file_parts(root_path)
 
 
-def resume_revision(config: Config, day: date, revision: int, *, deadline=None) -> Path:
+def resume_revision(
+    config: Config, day: date, revision: int, *, deadline=None, github=None
+) -> Path:
+    """Resume or finish sealing; ``github`` recovers pruned prior manifests."""
     db = publication_db(config)
     try:
         row = db.execute(
@@ -673,9 +788,10 @@ def resume_revision(config: Config, day: date, revision: int, *, deadline=None) 
             raise ValueError("unknown revision")
         bundle = bundle_path(config, day, revision)
         if row["status"] != "sealing":
-            verify_journal(bundle, json.loads(row["journal_json"]), deadline)
+            verify_journal(bundle, decode_ledger_json(row["journal_json"]), deadline)
+            _drop_entries(bundle)
             return bundle
-        request = json.loads(row["request_json"])
+        request = decode_ledger_json(row["request_json"])
         report, cap = request["trade_report"], request["part_bytes"]
         # Historical requests predate datasets and always captured both.
         depth_enabled = "depth" in request.get("datasets", ["trades", "depth"])
@@ -690,10 +806,14 @@ def resume_revision(config: Config, day: date, revision: int, *, deadline=None) 
             # Crash after journaling but before the SQLite state transition.
             journal = json.loads(journal_path.read_text())
             verify_journal(bundle, journal, deadline)
-            manifest = json.loads(
-                (bundle / f"manifest-rev{revision:02d}.json").read_text()
+            manifest, manifest_shards = read_manifest_file_parts(
+                bundle / f"manifest-rev{revision:02d}.json"
             )
-            _finish_seal(db, day, revision, manifest, journal)
+            root = json.loads(
+                (bundle / f"manifest-rev{revision:02d}.json").read_text(encoding="utf-8")
+            )
+            _finish_seal(db, day, revision, root, journal, manifest_shards)
+            _drop_entries(bundle)
             return bundle
         segments, depth_entries = [], []
         for seg in db.execute(
@@ -818,19 +938,22 @@ def resume_revision(config: Config, day: date, revision: int, *, deadline=None) 
                     )
                 )
         prior = db.execute(
-            "SELECT manifest_json FROM revisions WHERE day=? AND revision<? ORDER BY revision DESC LIMIT 1",
+            "SELECT * FROM revisions WHERE day=? AND revision<? ORDER BY revision DESC LIMIT 1",
             (str(day), revision),
         ).fetchone()
-        manifest = (
-            json.loads(prior[0])
-            if prior
-            else {
+        if prior:
+            from .publish import GitHub
+
+            manifest = (github or GitHub(config, deadline=deadline)).ledger_manifest(
+                db, day, prior
+            )
+        else:
+            manifest = {
                 "schema_version": 1,
                 "day": str(day),
                 "depth": {"assets": [], "segments": [], "segment_records": []},
                 "trades": {"assets": [], "instruments": {}},
             }
-        )
         if "ohlcv_report" in request:
             section = manifest.setdefault("ohlcv", {"assets": [], "files": []})
             section["assets"].extend(ohlcv_assets)
@@ -966,14 +1089,20 @@ def resume_revision(config: Config, day: date, revision: int, *, deadline=None) 
         # Must be durable BEFORE the revision could become public.
         _retry(config, day, not full)
         path = bundle / f"manifest-rev{revision:02d}.json"
-        write_json_atomic(path, manifest)
+        root, manifest_shard_records, manifest_shards, _ = shard_manifest(
+            bundle,
+            path,
+            manifest,
+            day,
+            revision,
+            root_limit=manifest_io.ROOT_LIMIT,
+            shard_limit=min(manifest_io.SHARD_LIMIT, manifest_io.ROOT_LIMIT),
+        )
         manifest_asset = _record(path, bundle, deadline) | {
             "name": path.name,
             "dataset": "manifest",
             "revision": revision,
         }
-        if manifest_asset["size"] >= 1024**3:
-            raise ValueError("cumulative manifest exceeds 1 GiB; fail closed")
         journal = {
             "day": str(day),
             "revision": revision,
@@ -981,27 +1110,55 @@ def resume_revision(config: Config, day: date, revision: int, *, deadline=None) 
             + trade_assets
             + ohlcv_assets
             + market_assets
+            + manifest_shard_records
             + [manifest_asset],
         }
         write_json_atomic(journal_path, journal)
-        _finish_seal(db, day, revision, manifest, journal)
+        _finish_seal(db, day, revision, root, journal, manifest_shards)
+        _drop_entries(bundle)
         return bundle
     finally:
         db.close()
 
 
-def _finish_seal(db, day, revision, manifest, journal):
+def _drop_entries(bundle):
+    """Remove the unpacked staging copy once the revision is durably sealed.
+
+    Publication and journal verification read only the tar parts and manifest
+    files in the bundle root; ``entries/`` exists solely to build them. Keeping
+    it doubles staging size for every unpublished revision.
+    """
+    entries = Path(bundle) / "entries"
+    if entries.is_dir():
+        shutil.rmtree(entries)
+
+
+def _finish_seal(db, day, revision, manifest, journal, manifest_shards=None):
+    summary = manifest_summary(manifest)
     with db:
         for asset in journal["assets"]:
             db.execute(
                 "INSERT OR IGNORE INTO parts(day,revision,name,record_json) VALUES (?,?,?,?)",
-                (str(day), revision, asset["name"], json.dumps(asset, sort_keys=True)),
+                (str(day), revision, asset["name"], encode_ledger_json(asset)),
             )
+        for name, payload in (manifest_shards or {}).items():
+            encoded = encode_ledger_json(payload)
+            db.execute(
+                "INSERT OR IGNORE INTO manifest_shards(day,revision,name,payload_json) VALUES (?,?,?,?)",
+                (str(day), revision, name, encoded),
+            )
+            saved = db.execute(
+                "SELECT payload_json FROM manifest_shards WHERE day=? AND revision=? AND name=?",
+                (str(day), revision, name),
+            ).fetchone()[0]
+            if saved != encoded and decode_ledger_json(saved) != payload:
+                raise ValueError("durable manifest shard changed during resume")
         db.execute(
-            "UPDATE revisions SET status='sealed',manifest_json=?,journal_json=? WHERE day=? AND revision=?",
+            "UPDATE revisions SET status='sealed',manifest_json=?,manifest_summary_json=?,journal_json=? WHERE day=? AND revision=?",
             (
-                json.dumps(manifest, sort_keys=True),
-                json.dumps(journal, sort_keys=True),
+                encode_ledger_json(manifest),
+                encode_ledger_json(summary),
+                encode_ledger_json(journal),
                 str(day),
                 revision,
             ),

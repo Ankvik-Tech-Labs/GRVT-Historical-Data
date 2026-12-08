@@ -22,13 +22,17 @@ from .api import GrvtAPI
 from .archive import pending_dates, resume_revision, retry_status, seal_revision
 from .config import PUBLIC_DATASETS, Config, DeadlineExceeded
 from .depth import collect_depth, depth_control, persist_discovery
+from .manifest import manifest_summary
 from .market import collect_market, market_status
 from .ohlcv import collect_ohlcv
 from .publish import GitHub, prune_if_critical, prune_verified, publish_revision
 from .storage import (
+    MAX_PUBLICATION_LEDGER_BYTES,
+    decode_ledger_json,
     disk_status,
     finish_date_run,
     publication_db,
+    reclaim_ledger_space,
     recover_date_runs,
     start_date_run,
     write_json_atomic,
@@ -112,12 +116,15 @@ class ObservedGitHub(GitHub):
 def revisions(config, day):
     db = publication_db(config)
     try:
-        return [
-            dict(r)
-            for r in db.execute(
-                "SELECT * FROM revisions WHERE day=? ORDER BY revision", (str(day),)
-            )
-        ]
+        result = []
+        for row in db.execute(
+            "SELECT day,revision,status,request_json,remote_verified,pruned "
+            "FROM revisions WHERE day=? AND (status!='committed' OR revision=("
+            "SELECT max(revision) FROM revisions WHERE day=?)) ORDER BY revision",
+            (str(day), str(day)),
+        ):
+            result.append(dict(row))
+        return result
     finally:
         db.close()
 
@@ -129,9 +136,9 @@ def run_date(config, day, *, deadline, end_ns=None, publish_only=False):
     unfinished = [r for r in rows if r["status"] != "committed"]
     incomplete = False
     for row in unfinished:
-        resume_revision(config, day, row["revision"], deadline=deadline)
+        resume_revision(config, day, row["revision"], deadline=deadline, github=github)
         publish_revision(config, day, row["revision"], deadline=deadline, github=github)
-        incomplete |= not json.loads(row["request_json"])["trade_report"]["complete"]
+        incomplete |= not decode_ledger_json(row["request_json"])["trade_report"]["complete"]
     # Reconcile remote commits first, then reclaim proven inputs before new work
     # can consume critical disk space or fail while retaining the global lock.
     prune_if_critical(config, datetime.now(UTC), deadline=deadline, github=github)
@@ -144,7 +151,7 @@ def run_date(config, day, *, deadline, end_ns=None, publish_only=False):
             )
     elif (
         end_ns is not None
-        and not (rows and json.loads(rows[-1]["request_json"]).get("end_ns") == end_ns)
+        and not (rows and decode_ledger_json(rows[-1]["request_json"]).get("end_ns") == end_ns)
     ) or (end_ns is None and day in pending_dates(config, utc_today())):
         api = GrvtAPI(config, deadline=deadline)
         try:
@@ -155,12 +162,16 @@ def run_date(config, day, *, deadline, end_ns=None, publish_only=False):
                 # own this metadata boundary before any instrument downloads.
                 persist_discovery(config.data_dir, day, discovered)
             previous = (
-                json.loads(rows[-1]["request_json"])["trade_report"] if rows else None
+                decode_ledger_json(rows[-1]["request_json"])["trade_report"] if rows else None
             )
             reusable = (
                 config.ohlcv_enabled
                 and previous
                 and previous.get("complete")
+                # Reports compacted by older releases lack the identity and
+                # provenance fields sealing re-validates; download again.
+                and "day" in previous
+                and "query_started_at_ns" in previous
                 and (previous["start_ns"], previous["end_ns"]) == window_bounds(day)
                 and end_ns is None
                 and set(instruments).issubset(previous["instruments"])
@@ -175,8 +186,12 @@ def run_date(config, day, *, deadline, end_ns=None, publish_only=False):
                     api, config.data_dir, day, instruments, end_ns=end_ns
                 )
             )
+            # OHLCV/market snapshots are global, not per tick day. Freeze them
+            # only into the newest day (or a same-day activation); re-seals of
+            # older days carry the published snapshot reference forward.
+            snapshot_day = end_ns is not None or day >= utc_today() - timedelta(days=1)
             ohlcv_report = None
-            if config.ohlcv_enabled:
+            if config.ohlcv_enabled and snapshot_day:
                 retained = {
                     p.stem
                     for p in (config.data_dir / "state/ohlcv/series").glob("*/*.json")
@@ -195,7 +210,7 @@ def run_date(config, day, *, deadline, end_ns=None, publish_only=False):
                     deadline=deadline,
                 )
             market_report = None
-            if config.market_enabled:
+            if config.market_enabled and snapshot_day:
                 market_report = collect_market(
                     api,
                     config.data_dir,
@@ -206,24 +221,58 @@ def run_date(config, day, *, deadline, end_ns=None, publish_only=False):
                 )
         finally:
             api.close()
+        release = github.release(day)
+        if release is not None and (
+            len(release["assets"]) + config.release_headroom_assets
+            > config.release_asset_cap
+        ):
+            # A new revision could never be published to this release; do not
+            # stage it. Collected canonical data stays in place.
+            logging.getLogger(__name__).error(
+                "%s: release has %d assets, below %d headroom under cap %d; "
+                "not sealing a new revision",
+                day,
+                len(release["assets"]),
+                config.release_headroom_assets,
+                config.release_asset_cap,
+            )
+            print(f"{day}: release asset headroom exhausted; not sealing", file=sys.stderr, flush=True)
+            return 1
         seal_revision(
             config,
             day,
             report,
             deadline=deadline,
+            github=github,
             allow_today=end_ns is not None,
             end_ns=end_ns,
-            **({"ohlcv_report": ohlcv_report} if config.ohlcv_enabled else {}),
-            **({"market_report": market_report} if config.market_enabled else {}),
+            **(
+                {"ohlcv_report": ohlcv_report}
+                if config.ohlcv_enabled and snapshot_day
+                else {}
+            ),
+            **(
+                {"market_report": market_report}
+                if config.market_enabled and snapshot_day
+                else {}
+            ),
+            **(
+                {"carry_forward_snapshots": True}
+                if (config.ohlcv_enabled or config.market_enabled) and not snapshot_day
+                else {}
+            ),
         )
         row = revisions(config, day)[-1]
         publish_revision(config, day, row["revision"], deadline=deadline, github=github)
         incomplete |= not report["complete"]
-        if config.ohlcv_enabled:
+        if ohlcv_report is not None:
             incomplete |= bool(ohlcv_report.get("failures"))
-        if config.market_enabled:
+        if market_report is not None:
             incomplete |= bool(market_report.get("failures"))
-    prune_verified(config, datetime.now(UTC), deadline=deadline, github=github)
+    removed = prune_verified(config, datetime.now(UTC), deadline=deadline, github=github)
+    logging.getLogger(__name__).info(
+        "post-publication cleanup removed %d local paths", len(removed)
+    )
     return int(incomplete)
 
 
@@ -359,7 +408,7 @@ def daily(
             return 75
         recover_date_runs(config)
         today = utc_today()
-        pending = pending_dates(config, today)
+        pending = pending_dates(config, today) if (allow_today or not publish_only) else set()
         if allow_today:
             if pending:
                 raise ValueError(
@@ -412,6 +461,14 @@ def daily(
                     print(f"{target}: {error}", file=sys.stderr, flush=True)
                 finally:
                     finish_date_run(config, target, attempt, outcome, error)
+        try:
+            reclaimed = reclaim_ledger_space(config)
+            if reclaimed:
+                logging.getLogger(__name__).info(
+                    "publication ledger VACUUM reclaimed %d bytes", reclaimed
+                )
+        except Exception as exc:  # noqa: BLE001 — space reclamation is best effort
+            print(f"ledger reclaim skipped: {exc}", file=sys.stderr, flush=True)
         return result
 
 
@@ -422,14 +479,26 @@ def _local_rows(config, *, attempts=False):
     db = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)
     db.row_factory = sqlite3.Row
     try:
-        return [
-            dict(r)
-            for r in db.execute(
-                "SELECT * FROM per_date_runs"
-                if attempts
-                else "SELECT day,revision,status,remote_verified,pruned FROM revisions"
+        if attempts:
+            return [dict(row) for row in db.execute("SELECT * FROM per_date_runs")]
+        columns = {row[1] for row in db.execute("PRAGMA table_info(revisions)")}
+        summary_column = (
+            "manifest_summary_json" if "manifest_summary_json" in columns else "NULL"
+        )
+        result = []
+        for row in db.execute(
+            "SELECT day,revision,status,remote_verified,pruned,"
+            f"{summary_column} AS manifest_summary_json FROM revisions"
+        ):
+            record = dict(row)
+            summary = record.pop("manifest_summary_json")
+            record["manifest_summary"] = (
+                manifest_summary(decode_ledger_json(summary))
+                if summary is not None
+                else None
             )
-        ]
+            result.append(record)
+        return result
     finally:
         db.close()
 
@@ -444,8 +513,15 @@ def status(config, *, check=False):
     )
     age = (now - heartbeat["received_ns"]) / 1e9 if heartbeat else None
     disk = disk_status(config.data_dir, config)
+    ledger_path = config.data_dir / "state/publication.sqlite"
+    ledger_bytes = ledger_path.stat().st_size if ledger_path.exists() else 0
     result = {
         "observed_at_ns": now,
+        "publication_ledger": {
+            "file_bytes": ledger_bytes,
+            "limit_bytes": MAX_PUBLICATION_LEDGER_BYTES,
+            "within_limit": ledger_bytes <= MAX_PUBLICATION_LEDGER_BYTES,
+        },
         "collector": {
             "live": age is not None and 0 <= age < 60,
             "heartbeat_age_seconds": age,
@@ -507,8 +583,31 @@ def status(config, *, check=False):
         write_json_atomic(config.data_dir / "state/status-health.json", result)
         path = config.data_dir / "logs/status.log"
         path.parent.mkdir(parents=True, exist_ok=True)
+        collector = result["collector"]
+        disk = result["disk"]
+        log_record = {
+            "observed_at_ns": now,
+            "datasets": result["datasets"],
+            "collector": {
+                key: collector[key]
+                for key in ("enabled", "live", "status", "reason", "heartbeat_age_seconds")
+                if key in collector
+            },
+            "disk": {
+                key: disk[key]
+                for key in (
+                    "tier",
+                    "free_fraction",
+                    "total_bytes",
+                    "free_bytes",
+                    "cleanup_requested",
+                )
+                if key in disk
+            },
+            "cleanup": result["cleanup"],
+        }
         with path.open("a") as stream:
-            stream.write(json.dumps(result, sort_keys=True) + "\n")
+            stream.write(json.dumps(log_record, sort_keys=True) + "\n")
     return result
 
 
@@ -544,7 +643,13 @@ def main(argv=None):
         command.add_argument("--data-dir", type=Path, default=DEFAULT_ROOT)
         command.add_argument(
             "--datasets",
-            choices=("trades", "trades,depth", "trades,ohlcv", "all"),
+            choices=(
+                "trades",
+                "trades,depth",
+                "trades,ohlcv",
+                "trades,ohlcv,ohlcv_extra",
+                "all",
+            ),
             default="trades,depth" if name in ("depth", "rotate-now") else "all",
         )
         if name in ("daily", "publish"):

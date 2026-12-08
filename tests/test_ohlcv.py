@@ -349,7 +349,9 @@ def test_frozen_snapshot_survives_interrupted_seal_and_later_correction(
     )
     monkeypatch.setattr(archive, "resume_revision", original)
     bundle = original(replace(api.config, datasets=("trades",)), DAY, 1)
-    assert archive.sha256(frozen) == old_hash
+    # The unpacked copy is reclaimed after sealing; the published manifest must
+    # still describe the frozen (pre-correction) bytes, not the newer source.
+    assert not frozen.exists()
     manifest = json.loads((bundle / "manifest-rev01.json").read_text())
     assert (
         manifest["ohlcv"]["latest_snapshot"]["snapshot_at_ns"]
@@ -396,8 +398,12 @@ def test_snapshot_shards_remote_hashes_cumulative_refs_and_retention(
     assert hashlib.sha256(canonical_bytes).hexdigest() == entry["sha256"]
     raw = list((tmp_path / "state/ohlcv/queries").rglob("page-*.json"))
     prune_verified(config, datetime.now(UTC), github=gh)
-    assert canonical.exists() and all(p.exists() for p in raw)
-    second = archive.seal_revision(config, DAY, report(), ohlcv_report=snapshot)
+    # Canonical candles stay; uploaded raw query page envelopes are reclaimed.
+    assert raw and canonical.exists() and not any(p.exists() for p in raw)
+    snapshot = collect(api, tmp_path)
+    second = archive.seal_revision(
+        config, DAY, report(), ohlcv_report=snapshot, github=gh
+    )
     latest = json.loads((second / "manifest-rev02.json").read_text())
     assert {a["name"] for a in assets} <= {a["name"] for a in latest["ohlcv"]["assets"]}
     publish_revision(config, DAY, 2, github=gh)
@@ -490,10 +496,15 @@ def test_ohlcv_worker_reuses_pruned_terminal_ticks_under_publication_lock(
     with cli.publication_lock(config, 0):
         assert cli.run_date(config, DAY, deadline=time.monotonic() + 60) == 0
     assert observed and "Active revision: 2" in gh.state["body"]
-    assert (
-        json.loads(cli.revisions(config, DAY)[-1]["manifest_json"])["ohlcv"]["status"]
-        == "api-exhausted"
-    )
+    from grvt_data.storage import decode_ledger_json, publication_db
+
+    db = publication_db(config)
+    summary = db.execute(
+        "SELECT manifest_summary_json FROM revisions WHERE day=? ORDER BY revision DESC",
+        (str(DAY),),
+    ).fetchone()[0]
+    db.close()
+    assert decode_ledger_json(summary)["ohlcv_status"] == "api-exhausted"
     assert DAY not in archive.pending_dates(config, DAY + timedelta(days=1))
     assert DAY + timedelta(days=1) in archive.pending_dates(
         config, DAY + timedelta(days=2)
@@ -555,3 +566,118 @@ def test_rollover_prioritizes_current_closed_day_over_unfinished_recent_window(
     assert new["end_ns"] == END + ohlcv.DAY and new["start_ns"] == original["start_ns"]
     assert later["intervals"]["1m"][INSTRUMENT]["history"]["end_ns"] == END
     assert not later["complete"]
+
+
+def test_older_day_revision_carries_snapshot_forward_without_repacking(
+    tmp_path, minute_only
+):
+    from test_archive import trade_report
+
+    config = settings(tmp_path)
+    api = API(config, lambda *a: {"result": [candle()], "next": ""})
+    archive.seal_revision(config, DAY, trade_report(config), ohlcv_report=collect(api, tmp_path))
+    committed(config)
+    bundle = archive.seal_revision(
+        config, DAY, trade_report(config), carry_forward_snapshots=True
+    )
+    journal = json.loads((bundle / "journal.json").read_text())
+    assert not [a for a in journal["assets"] if a.get("dataset") == "ohlcv"]
+    manifest = json.loads((bundle / "manifest-rev02.json").read_text())
+    # The cumulative manifest still points readers at the rev01 snapshot.
+    assert manifest["ohlcv"]["snapshot_revision"] == 1
+    assert [f["revision"] for f in manifest["ohlcv"]["files"]] == [1]
+    with pytest.raises(ValueError, match="carried-forward"):
+        archive.seal_revision(
+            config,
+            DAY,
+            trade_report(config),
+            ohlcv_report=collect(api, tmp_path),
+            carry_forward_snapshots=True,
+        )
+
+
+@pytest.mark.parametrize("age_days, collects", [(1, True), (3, False)])
+def test_run_date_collects_snapshots_only_for_newest_day(
+    tmp_path, monkeypatch, age_days, collects
+):
+    config = Config(data_dir=tmp_path, datasets=PUBLIC_DATASETS)
+    monkeypatch.setattr(cli, "utc_today", lambda: DAY + timedelta(days=age_days))
+    monkeypatch.setattr(cli, "pending_dates", lambda *a: {DAY})
+
+    class Stub:
+        def instruments(self, **kw):
+            return [{"instrument": INSTRUMENT, "create_time": str(START)}]
+
+        def close(self):
+            pass
+
+    class NoRelease:
+        def __init__(self, *a, **kw):
+            pass
+
+        def release(self, day):
+            return None
+
+    monkeypatch.setattr(cli, "GrvtAPI", lambda *a, **kw: Stub())
+    monkeypatch.setattr(cli, "ObservedGitHub", NoRelease)
+    monkeypatch.setattr(cli, "prune_if_critical", lambda *a, **kw: [])
+    monkeypatch.setattr(cli, "download_trades", lambda *a, **kw: report())
+    collected = []
+    monkeypatch.setattr(
+        cli, "collect_ohlcv", lambda *a, **kw: collected.append("ohlcv") or {"files": []}
+    )
+    monkeypatch.setattr(
+        cli, "collect_market", lambda *a, **kw: collected.append("market") or {"files": []}
+    )
+
+    class Sealed(Exception):
+        pass
+
+    seen = {}
+
+    def seal(*a, **kw):
+        seen.update(kw)
+        raise Sealed
+
+    monkeypatch.setattr(cli, "seal_revision", seal)
+    with pytest.raises(Sealed):
+        cli.run_date(config, DAY, deadline=time.monotonic() + 60)
+    if collects:
+        assert collected == ["ohlcv", "market"]
+        assert not seen.get("carry_forward_snapshots")
+    else:
+        assert collected == []
+        assert seen["carry_forward_snapshots"] is True
+        assert "ohlcv_report" not in seen and "market_report" not in seen
+
+
+def test_run_date_does_not_stage_revision_without_release_headroom(
+    tmp_path, monkeypatch
+):
+    config = Config(data_dir=tmp_path, datasets=("trades",))
+    monkeypatch.setattr(cli, "utc_today", lambda: DAY + timedelta(days=1))
+    monkeypatch.setattr(cli, "pending_dates", lambda *a: {DAY})
+
+    class Stub:
+        def instruments(self, **kw):
+            return [{"instrument": INSTRUMENT, "create_time": str(START)}]
+
+        def close(self):
+            pass
+
+    class FullRelease:
+        def __init__(self, *a, **kw):
+            pass
+
+        def release(self, day):
+            return {"draft": False, "body": "", "assets": [{"name": str(i)} for i in range(900)]}
+
+    monkeypatch.setattr(cli, "GrvtAPI", lambda *a, **kw: Stub())
+    monkeypatch.setattr(cli, "ObservedGitHub", FullRelease)
+    monkeypatch.setattr(cli, "download_trades", lambda *a, **kw: report())
+    monkeypatch.setattr(
+        cli, "seal_revision", lambda *a, **kw: pytest.fail("staged an unpublishable revision")
+    )
+    monkeypatch.setattr(cli, "prune_if_critical", lambda *a, **kw: [])
+    monkeypatch.setattr(cli, "prune_verified", lambda *a, **kw: [])
+    assert cli.run_date(config, DAY, deadline=time.monotonic() + 60) == 1
