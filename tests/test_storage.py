@@ -14,7 +14,7 @@ def test_large_revision_payloads_fit_in_one_sqlite_row(tmp_path):
     """A cumulative request, manifest and journal must not hit SQLite's row cap."""
     payload = "daily-lineage" * 120_000
     request = {"report": payload}
-    manifest = {"market": payload}
+    manifest = {"market": {"latest_snapshot": {}, "files": payload}}
     journal = {"assets": [], "lineage": payload}
     db = publication_db(tmp_path)
     try:

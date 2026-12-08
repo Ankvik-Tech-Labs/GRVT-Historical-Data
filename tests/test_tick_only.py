@@ -115,9 +115,10 @@ def test_daily_download_publishes_and_retains_185_canonical_files(
     assert not any("depth" in a["name"] for a in gh.state["assets"])
     with publication_db(config) as db:
         assert db.execute("SELECT count(*) FROM segments").fetchone()[0] == 0
-        saved = json.loads(
-            db.execute("SELECT manifest_json FROM revisions").fetchone()[0]
-        )
+        # The committed revision is pruned; its manifest is read back from
+        # the published release, as production scheduling does.
+        row = db.execute("SELECT * FROM revisions").fetchone()
+        saved = gh.ledger_manifest(db, day, row)
     assert saved["depth"]["status"] == "disabled"
     assert saved["trades"]["full_day_complete"]
     assert (

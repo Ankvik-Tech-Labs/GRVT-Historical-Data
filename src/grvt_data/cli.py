@@ -22,8 +22,8 @@ from .api import GrvtAPI
 from .archive import pending_dates, resume_revision, retry_status, seal_revision
 from .config import PUBLIC_DATASETS, Config, DeadlineExceeded
 from .depth import collect_depth, depth_control, persist_discovery
-from .market import collect_market, market_status
 from .manifest import manifest_summary
+from .market import collect_market, market_status
 from .ohlcv import collect_ohlcv
 from .publish import GitHub, prune_if_critical, prune_verified, publish_revision
 from .storage import (
@@ -136,7 +136,7 @@ def run_date(config, day, *, deadline, end_ns=None, publish_only=False):
     unfinished = [r for r in rows if r["status"] != "committed"]
     incomplete = False
     for row in unfinished:
-        resume_revision(config, day, row["revision"], deadline=deadline)
+        resume_revision(config, day, row["revision"], deadline=deadline, github=github)
         publish_revision(config, day, row["revision"], deadline=deadline, github=github)
         incomplete |= not decode_ledger_json(row["request_json"])["trade_report"]["complete"]
     # Reconcile remote commits first, then reclaim proven inputs before new work
@@ -168,6 +168,10 @@ def run_date(config, day, *, deadline, end_ns=None, publish_only=False):
                 config.ohlcv_enabled
                 and previous
                 and previous.get("complete")
+                # Reports compacted by older releases lack the identity and
+                # provenance fields sealing re-validates; download again.
+                and "day" in previous
+                and "query_started_at_ns" in previous
                 and (previous["start_ns"], previous["end_ns"]) == window_bounds(day)
                 and end_ns is None
                 and set(instruments).issubset(previous["instruments"])
@@ -239,6 +243,7 @@ def run_date(config, day, *, deadline, end_ns=None, publish_only=False):
             day,
             report,
             deadline=deadline,
+            github=github,
             allow_today=end_ns is not None,
             end_ns=end_ns,
             **(

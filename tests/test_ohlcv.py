@@ -398,8 +398,12 @@ def test_snapshot_shards_remote_hashes_cumulative_refs_and_retention(
     assert hashlib.sha256(canonical_bytes).hexdigest() == entry["sha256"]
     raw = list((tmp_path / "state/ohlcv/queries").rglob("page-*.json"))
     prune_verified(config, datetime.now(UTC), github=gh)
-    assert canonical.exists() and all(p.exists() for p in raw)
-    second = archive.seal_revision(config, DAY, report(), ohlcv_report=snapshot)
+    # Canonical candles stay; uploaded raw query page envelopes are reclaimed.
+    assert raw and canonical.exists() and not any(p.exists() for p in raw)
+    snapshot = collect(api, tmp_path)
+    second = archive.seal_revision(
+        config, DAY, report(), ohlcv_report=snapshot, github=gh
+    )
     latest = json.loads((second / "manifest-rev02.json").read_text())
     assert {a["name"] for a in assets} <= {a["name"] for a in latest["ohlcv"]["assets"]}
     publish_revision(config, DAY, 2, github=gh)
@@ -492,10 +496,15 @@ def test_ohlcv_worker_reuses_pruned_terminal_ticks_under_publication_lock(
     with cli.publication_lock(config, 0):
         assert cli.run_date(config, DAY, deadline=time.monotonic() + 60) == 0
     assert observed and "Active revision: 2" in gh.state["body"]
-    assert (
-        json.loads(cli.revisions(config, DAY)[-1]["manifest_json"])["ohlcv"]["status"]
-        == "api-exhausted"
-    )
+    from grvt_data.storage import decode_ledger_json, publication_db
+
+    db = publication_db(config)
+    summary = db.execute(
+        "SELECT manifest_summary_json FROM revisions WHERE day=? ORDER BY revision DESC",
+        (str(DAY),),
+    ).fetchone()[0]
+    db.close()
+    assert decode_ledger_json(summary)["ohlcv_status"] == "api-exhausted"
     assert DAY not in archive.pending_dates(config, DAY + timedelta(days=1))
     assert DAY + timedelta(days=1) in archive.pending_dates(
         config, DAY + timedelta(days=2)

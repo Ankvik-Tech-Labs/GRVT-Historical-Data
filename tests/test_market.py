@@ -16,7 +16,7 @@ from test_publish import FakeGitHub
 
 from grvt_data import archive, cli, market
 from grvt_data.api import CursorRejected, GrvtAPI
-from grvt_data.config import PUBLIC_DATASETS, Config
+from grvt_data.config import LEGACY_PUBLIC_DATASETS, PUBLIC_DATASETS, Config
 from grvt_data.publish import prune_verified, publish_revision
 from grvt_data.storage import write_json_atomic
 from grvt_data.trades import window_bounds
@@ -28,7 +28,7 @@ START, END = window_bounds(DAY)
 def settings(root, **kwargs):
     return Config(
         data_dir=root,
-        datasets=PUBLIC_DATASETS,
+        datasets=LEGACY_PUBLIC_DATASETS,
         market_page_budget=kwargs.pop("market_page_budget", 1000),
         market_budget_seconds=100,
         **kwargs,
@@ -281,7 +281,7 @@ def test_bounds_exclude_inclusive_funding_end_and_unclosed_candles(tmp_path):
 
 
 def test_freeze_publish_cumulative_assets_and_verified_cleanup_retain_canonical(
-    tmp_path,
+    tmp_path, monkeypatch
 ):
     config = settings(tmp_path)
     snapshot = collect(API(config), tmp_path)
@@ -317,6 +317,13 @@ def test_freeze_publish_cumulative_assets_and_verified_cleanup_retain_canonical(
         assert hashlib.sha256(data).hexdigest() == e["sha256"]
     prune_verified(config, datetime.now(UTC), github=gh)
     assert all(p.read_bytes() == b for p, b in originals.items())
+    # Verified cleanup drops uploaded page caches; each revision freezes a
+    # freshly collected snapshot.
+    snapshot = collect(API(config), tmp_path)
+    # The pruned prior manifest is recovered from the (fake) release.
+    from grvt_data import publish as publish_module
+
+    monkeypatch.setattr(publish_module, "GitHub", lambda *a, **kw: gh)
     second = archive.seal_revision(
         config, DAY, report(), ohlcv_report=ohlcv, market_report=snapshot
     )
@@ -330,7 +337,7 @@ def test_freeze_publish_cumulative_assets_and_verified_cleanup_retain_canonical(
 
 def test_all_mode_requires_reports_and_partial_market_requeues_terminal_ticks(tmp_path):
     config = settings(tmp_path, market_page_budget=8)
-    with pytest.raises(ValueError, match="coverage reports"):
+    with pytest.raises(ValueError, match="candle and market reports"):
         archive.seal_revision(config, DAY, report())
     snapshot = collect(API(config), tmp_path)
     assert not snapshot["complete"]
@@ -432,7 +439,14 @@ def test_seal_resume_uses_frozen_market_bytes_after_source_changes(
         for e in manifest["market"]["files"][0]["entries"]
         if e["path"].endswith(str(canonical.relative_to(tmp_path)))
     )
-    assert (bundle / frozen["path"]).read_bytes() == old
+    # The unpacked copy is reclaimed after sealing; the sealed tar parts must
+    # contain the frozen (pre-correction) bytes.
+    packed = {}
+    for part in bundle.glob("*.tar.gz"):
+        with tarfile.open(part, mode="r:gz") as tar:
+            packed.update({m.name: tar.extractfile(m).read() for m in tar.getmembers()})
+    data = b"".join(packed[p] for p in frozen.get("chunks", [frozen["path"]]))
+    assert data == old
     assert frozen["sha256"] == hashlib.sha256(old).hexdigest()
 
 
@@ -628,8 +642,10 @@ def test_old_terminal_manifest_is_requeued_for_overlap_repair(tmp_path):
         ).fetchone()
         manifest = json.loads(row[0])
         manifest["market"]["latest_snapshot"].pop("candle_overlap_policy_version")
+        # Model a row sealed before the overlap policy (and before compact
+        # summaries existed): scheduling must derive from the manifest.
         db.execute(
-            "UPDATE revisions SET manifest_json=? WHERE day=?",
+            "UPDATE revisions SET manifest_json=?,manifest_summary_json=NULL WHERE day=?",
             (json.dumps(manifest), str(DAY)),
         )
     db.close()

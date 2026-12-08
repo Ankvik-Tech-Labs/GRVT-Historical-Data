@@ -334,6 +334,7 @@ def seal_revision(
     ohlcv_report=None,
     market_report=None,
     carry_forward_snapshots=False,
+    github=None,
 ) -> Path:
     """Seal one revision of ``day``.
 
@@ -510,7 +511,7 @@ def seal_revision(
                 }
             ):
                 raise ValueError("receipt segment missing or outside target date")
-        return resume_revision(config, day, revision, deadline=deadline)
+        return resume_revision(config, day, revision, deadline=deadline, github=github)
     finally:
         db.close()
 
@@ -774,7 +775,10 @@ def verify_journal(bundle, journal, deadline=None):
             read_manifest_file_parts(root_path)
 
 
-def resume_revision(config: Config, day: date, revision: int, *, deadline=None) -> Path:
+def resume_revision(
+    config: Config, day: date, revision: int, *, deadline=None, github=None
+) -> Path:
+    """Resume or finish sealing; ``github`` recovers pruned prior manifests."""
     db = publication_db(config)
     try:
         row = db.execute(
@@ -940,7 +944,7 @@ def resume_revision(config: Config, day: date, revision: int, *, deadline=None) 
         if prior:
             from .publish import GitHub
 
-            manifest = GitHub(config, deadline=deadline).ledger_manifest(
+            manifest = (github or GitHub(config, deadline=deadline)).ledger_manifest(
                 db, day, prior
             )
         else:

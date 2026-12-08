@@ -364,7 +364,7 @@ def test_pruning_retains_open_unverified_and_small_state(sealed):
     assert active.exists() and state.exists() and unreserved.exists()
     assert (config.data_dir / "state" / "publication.sqlite").exists()
     assert not (config.data_dir / "staging" / str(DAY) / "rev01").exists()
-    seal_revision(config, DAY, report())
+    seal_revision(config, DAY, report(), github=gh)
     assert prune_verified(config, datetime.now(UTC), github=gh) == []
     assert unreserved.exists()
 

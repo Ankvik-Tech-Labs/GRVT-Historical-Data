@@ -525,7 +525,7 @@ def test_activation_owns_exact_indices_and_completes_after_prune(tmp_path, monke
 
     monkeypatch.setattr(archive, "datetime", Tomorrow)
     assert day in pending_dates(config, day + timedelta(days=1))
-    bundle = seal_revision(config, day, trade_report(config, day))
+    bundle = seal_revision(config, day, trade_report(config, day), github=gh)
     final = json.loads((bundle / "manifest-rev02.json").read_text())
     assert final["trades"]["full_day_complete"]
     assert len(final["depth"]["segments"]) == 3

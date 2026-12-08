@@ -9,14 +9,14 @@ import shutil
 import subprocess
 import tempfile
 import time
-from urllib.parse import quote
 from datetime import date, datetime
 from pathlib import Path
+from urllib.parse import quote
 
 from .archive import bundle_path, verify_journal
 from .config import Config, remaining_seconds
-from .manifest import FORMAT as SHARDED_MANIFEST_FORMAT, manifest_summary
-from .manifest import read_ledger_manifest
+from .manifest import FORMAT as SHARDED_MANIFEST_FORMAT
+from .manifest import manifest_summary, read_ledger_manifest
 from .storage import decode_ledger_json, encode_ledger_json, publication_db
 
 POINTER = re.compile(
@@ -390,7 +390,9 @@ class GitHub:
                 )
             value = json.loads(payload)
             if not isinstance(value, dict):
-                raise ValueError(
+                # Integrity failure of remote data, handled with the other
+                # manifest checks as ValueError (fail closed).
+                raise ValueError(  # noqa: TRY004
                     f"published manifest asset is not an object: {record['name']}"
                 )
             return value
@@ -433,17 +435,30 @@ def _manifest_asset(db, row):
     )
 
 
+# Per-instrument pagination bookkeeping that is never needed once a revision
+# is committed and can be large (one entry per page).
+_PRUNABLE_INSTRUMENT_FIELDS = frozenset({"seen_cursors", "page_fingerprints"})
+
+
 def _pruned_request(request):
-    """Keep only request fields used by scheduling after local pruning."""
+    """Keep request fields used by scheduling and tick reuse after pruning.
+
+    ``run_date`` reuses a committed complete trade report when re-sealing a
+    day (e.g. a later snapshot of yesterday), and sealing re-validates its
+    window identity and query provenance, so those fields must survive.
+    """
     report = request.get("trade_report") or {}
     compacted = {
         "end_ns": request.get("end_ns"),
         "trade_report": {
+            **{k: v for k, v in report.items() if k != "instruments"},
             "complete": report.get("complete", False),
-            "start_ns": report.get("start_ns"),
-            "end_ns": report.get("end_ns"),
             "instruments": {
-                name: {"path": record.get("path")}
+                name: {
+                    k: v
+                    for k, v in record.items()
+                    if k not in _PRUNABLE_INSTRUMENT_FIELDS
+                }
                 for name, record in (report.get("instruments") or {}).items()
             },
         },
