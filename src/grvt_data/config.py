@@ -6,8 +6,8 @@ from pathlib import Path
 
 Instrument = dict[str, object]
 Trade = dict[str, object]
-PUBLIC_DATASETS = ("trades", "ohlcv", "ohlcv_extra")
-LEGACY_PUBLIC_DATASETS = (
+# ``--datasets all``: every public dataset except order-book depth.
+PUBLIC_DATASETS = (
     "trades",
     "ohlcv",
     "funding",
@@ -15,6 +15,10 @@ LEGACY_PUBLIC_DATASETS = (
     "metadata",
     "ohlcv_extra",
 )
+# Kept for callers that named the full set explicitly.
+LEGACY_PUBLIC_DATASETS = PUBLIC_DATASETS
+# Ticks plus all candle views, without funding/ticker/metadata.
+CANDLE_DATASETS = ("trades", "ohlcv", "ohlcv_extra")
 
 
 @dataclass(frozen=True)
@@ -72,8 +76,8 @@ class Config:
             ("trades",),
             ("trades", "depth"),
             ("trades", "ohlcv"),
+            CANDLE_DATASETS,
             PUBLIC_DATASETS,
-            LEGACY_PUBLIC_DATASETS,
         ):
             raise ValueError(
                 "datasets must be trades, trades,depth, trades,ohlcv, trades,ohlcv,ohlcv_extra or all"
