@@ -718,3 +718,21 @@ def test_slow_deep_funding_cannot_starve_candle_stage(tmp_path, monkeypatch):
     )
     assert result["family_time_limits_reached"] == ["funding"]
     assert api.deadline is None
+
+
+def test_all_datasets_include_funding_ticker_and_metadata(monkeypatch):
+    seen = []
+    monkeypatch.setattr(cli, "daily", lambda config, **kw: seen.append(config) or 0)
+    cli.main(["daily", "--datasets", "all"])
+    assert set(seen[-1].datasets) == {
+        "trades",
+        "ohlcv",
+        "funding",
+        "ticker",
+        "metadata",
+        "ohlcv_extra",
+    }
+    assert seen[-1].market_enabled
+    # The candles-only mode stays available explicitly.
+    cli.main(["daily", "--datasets", "trades,ohlcv,ohlcv_extra"])
+    assert seen[-1].datasets == ("trades", "ohlcv", "ohlcv_extra")
