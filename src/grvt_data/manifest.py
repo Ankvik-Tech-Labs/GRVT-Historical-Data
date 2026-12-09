@@ -101,7 +101,9 @@ def _shard_tree(value, path, *, bundle, day, revision, shard_limit, records, pay
             "start": offset,
             "entries": [],
         }
-        return len(_json_bytes(empty)) - 2  # replace the empty [] with its contents
+        # Entries are written inside the record's "[]" (still counted here),
+        # and write_json_atomic appends a trailing newline.
+        return len(_json_bytes(empty)) + 1
 
     prefix_size = record_prefix_size(start)
     for item in entries:

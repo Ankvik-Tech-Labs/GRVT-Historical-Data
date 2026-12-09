@@ -887,3 +887,21 @@ def test_staging_budget_blocks_new_revisions_but_keeps_inputs(tmp_path):
         __import__("pathlib").Path(s["path"]).exists()
         for s in ticks["instruments"].values()
     )
+
+
+@pytest.mark.parametrize("shard_limit", range(4000, 4040))
+def test_shards_fill_to_the_limit_without_exceeding_it(tmp_path, shard_limit):
+    """Shards are packed up to the limit; the written file (with its array
+    brackets and trailing newline) must never exceed it."""
+    from grvt_data.manifest import read_manifest_file, shard_manifest
+
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    manifest = {"trades": {"samples": ["s" * 37 for _ in range(1000)]}}
+    root_path = bundle / "manifest-rev01.json"
+    _root, shards, _, sharded = shard_manifest(
+        bundle, root_path, manifest, DAY, 1, root_limit=10_000, shard_limit=shard_limit
+    )
+    assert sharded and shards
+    assert all((bundle / s["path"]).stat().st_size <= shard_limit for s in shards)
+    assert read_manifest_file(root_path) == manifest
