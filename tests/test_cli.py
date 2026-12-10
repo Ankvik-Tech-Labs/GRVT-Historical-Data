@@ -741,3 +741,14 @@ def test_status_critical_cleanup_paths_are_json_safe_and_release_lock(
     assert "date_runs" not in lines[-1]
     with cli.publication_lock(config, 0) as fd:
         assert fd is not None
+
+
+def test_unsupported_instruments_are_stable_perps_only():
+    from grvt_data.cli import unsupported_instruments
+
+    discovered = [
+        {"instrument": "BTC_USDT_Perp", "kind": "PERPETUAL"},
+        {"instrument": "XAU_USDC_SFP", "kind": "STABLE_PERP"},
+        {"instrument": "NEW_USDC_SFP"},  # kind missing: the name still marks it
+    ]
+    assert unsupported_instruments(discovered) == {"XAU_USDC_SFP", "NEW_USDC_SFP"}

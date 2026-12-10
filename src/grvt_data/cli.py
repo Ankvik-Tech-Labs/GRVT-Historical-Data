@@ -129,6 +129,15 @@ def revisions(config, day):
         db.close()
 
 
+def unsupported_instruments(discovered) -> set[str]:
+    """Instruments whose candle/funding/ticker routes GRVT always rejects."""
+    return {
+        row["instrument"]
+        for row in discovered
+        if row.get("kind") == "STABLE_PERP" or row["instrument"].endswith("_USDC_SFP")
+    }
+
+
 def run_date(config, day, *, deadline, end_ns=None, publish_only=False):
     """Internal unlocked worker. Reconcile unfinished remote work before new work."""
     github = ObservedGitHub(config, deadline=deadline)
@@ -190,6 +199,10 @@ def run_date(config, day, *, deadline, end_ns=None, publish_only=False):
             # only into the newest day (or a same-day activation); re-seals of
             # older days carry the published snapshot reference forward.
             snapshot_day = end_ns is not None or day >= utc_today() - timedelta(days=1)
+            # GRVT rejects candle, funding and ticker routes for stable perps
+            # (HTTP 400/403 codes 3043, 3008, 7725). Requesting them only makes
+            # every snapshot day permanently incomplete, so skip them.
+            unsupported = unsupported_instruments(discovered)
             ohlcv_report = None
             if config.ohlcv_enabled and snapshot_day:
                 retained = {
@@ -205,7 +218,7 @@ def run_date(config, day, *, deadline, end_ns=None, publish_only=False):
                     api,
                     config.data_dir,
                     day,
-                    sorted(set(instruments) | retained),
+                    sorted((set(instruments) | retained) - unsupported),
                     end_ns=end_ns,
                     deadline=deadline,
                 )
@@ -215,7 +228,7 @@ def run_date(config, day, *, deadline, end_ns=None, publish_only=False):
                     api,
                     config.data_dir,
                     day,
-                    sorted(set(instruments) | retained),
+                    sorted((set(instruments) | retained) - unsupported),
                     end_ns=end_ns,
                     deadline=deadline,
                 )
