@@ -16,7 +16,7 @@ from test_archive import DAY, committed, report
 from test_publish import FakeGitHub
 
 from grvt_data import archive, cli, ohlcv
-from grvt_data.api import CursorRejected, GrvtAPI
+from grvt_data.api import APIError, CursorRejected, GrvtAPI
 from grvt_data.config import PUBLIC_DATASETS, Config, DeadlineExceeded
 from grvt_data.publish import prune_verified, publish_revision
 from grvt_data.storage import write_json_atomic
@@ -291,6 +291,98 @@ def test_stage_deadline_is_passed_to_network_then_restored(tmp_path, minute_only
     assert api.deadline == original
 
 
+class Venue:
+    """GRVT as observed on 2026-12-23: newest first, inclusive end, broken cursor."""
+
+    def __init__(self, first, last, missing=()):
+        self.opens = [
+            t for t in range(first, last + MINUTE, MINUTE) if t not in set(missing)
+        ]
+        self.calls = []
+
+    def __call__(self, request):
+        body = json.loads(request.content)
+        self.calls.append(body)
+        low, high = int(body["start_time"]), int(body["end_time"])
+        rows = [t for t in reversed(self.opens) if low <= t <= high]
+        if body["cursor"]:
+            # A cursor page holds one candle and then claims to be the last.
+            return httpx.Response(
+                200,
+                json={"result": [candle(rows[1000])] if rows[1000:] else [], "next": ""},
+            )
+        page = rows[: body["limit"]]
+        return httpx.Response(
+            200,
+            json={
+                "result": [candle(t) for t in page],
+                "next": "opaque" if rows[len(page) :] else "",
+            },
+        )
+
+
+@pytest.fixture
+def venue_api(tmp_path):
+    clients = []
+
+    def make(venue):
+        client = httpx.Client(transport=httpx.MockTransport(venue))
+        clients.append(client)
+        api = GrvtAPI(settings(tmp_path), client=client)
+        api._sleep = lambda *a: None
+        return api
+
+    yield make
+    for client in clients:
+        client.close()
+
+
+def test_every_minute_of_the_recent_window_is_collected(
+    tmp_path, minute_only, venue_api
+):
+    gap = START + 90 * MINUTE
+    venue = Venue(END - 3 * ohlcv.DAY, END, missing=[gap])
+    report = collect(venue_api(venue), tmp_path)
+    assert report["complete"] and not report["failures"]
+    rows = [r["open_time"] for r in read(tmp_path)]
+    # A minute the venue never published stays missing; nothing else does.
+    assert rows == [t for t in venue.opens if t < END]
+    assert len([t for t in rows if START <= t < END]) == 1439
+    assert not any(call["cursor"] for call in venue.calls)
+
+
+def test_candle_page_stops_at_the_window_start_and_on_short_pages(venue_api):
+    venue = Venue(END - 3 * ohlcv.DAY, END)
+    api = venue_api(venue)
+    first = api.candle_page(INSTRUMENT, "CI_1_M", END - 999 * MINUTE, END)
+    assert len(first["result"]) == 1000 and first["next"] == ""
+    first = api.candle_page(INSTRUMENT, "CI_1_M", END - 1500 * MINUTE, END)
+    assert first["next"] == f"before:{END - 999 * MINUTE - 1}"
+    second = api.candle_page(
+        INSTRUMENT, "CI_1_M", END - 1500 * MINUTE, END, first["next"]
+    )
+    assert len(second["result"]) == 501 and second["next"] == ""
+
+
+@pytest.mark.parametrize("cursor", ["eyJvcGVuVGltZSI6MX0", "before:", "before:x"])
+def test_candle_page_rejects_the_venue_cursor_without_a_request(venue_api, cursor):
+    venue = Venue(START, END)
+    with pytest.raises(CursorRejected):
+        venue_api(venue).candle_page(INSTRUMENT, "CI_1_M", START, END, cursor)
+    assert not venue.calls
+
+
+@pytest.mark.parametrize(
+    "result", [[], [{"open_time": None}], [candle(END + MINUTE)]]
+)
+def test_candle_page_refuses_to_page_past_an_unusable_page(venue_api, result):
+    api = venue_api(
+        lambda request: httpx.Response(200, json={"result": result, "next": "more"})
+    )
+    with pytest.raises(APIError, match="candle page"):
+        api.candle_page(INSTRUMENT, "CI_1_M", START, END)
+
+
 def test_api_payload_retries_and_optional_empty_next(tmp_path):
     calls = []
 
@@ -306,7 +398,7 @@ def test_api_payload_retries_and_optional_empty_next(tmp_path):
     )
     api._sleep = lambda *a: None
     try:
-        assert api.candle_page(INSTRUMENT, "CI_1_M", 0, END, "cursor")["next"] == ""
+        assert api.candle_page(INSTRUMENT, "CI_1_M", 0, END, f"before:{START}")["next"] == ""
     finally:
         api.close()
     assert len(calls) == 2
@@ -315,9 +407,9 @@ def test_api_payload_retries_and_optional_empty_next(tmp_path):
         "interval": "CI_1_M",
         "type": "TRADE",
         "start_time": "0",
-        "end_time": str(END),
+        "end_time": str(START),
         "limit": 1000,
-        "cursor": "cursor",
+        "cursor": "",
     }
 
 

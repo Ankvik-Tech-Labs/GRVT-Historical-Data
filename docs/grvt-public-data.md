@@ -31,7 +31,9 @@ also retain complete `record_json` and actual page `observed_at_ns`; unknown sou
 fields survive normalization.
 
 Funding and candles query from start zero with reverse cursors until actual API
-exhaustion. Bounds remain fixed while paginating. Recent funding queries overlap two days; candle overlap is the larger of two days
+exhaustion. GRVT's own candle cursor returns one candle and then reports the end, so candle
+pages move the inclusive `end_time` below the oldest candle received instead; the
+saved `next` value (`before:<ns>`) is the client's, not the venue's. Bounds remain fixed while paginating. Recent funding queries overlap two days; candle overlap is the larger of two days
 and twice the native interval duration. Legacy short-overlap states repair from
 the original history boundary, including already-exhausted states.
 Monthly files union by instrument/series/event time, and newer observations win
