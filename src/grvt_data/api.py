@@ -28,6 +28,7 @@ class UnsupportedInstrument(APIError):
 
 
 UNSUPPORTED_ENDPOINT_CODES = frozenset({7725})
+CANDLE_CURSOR = "before:"
 
 
 class GrvtAPI:
@@ -194,6 +195,18 @@ class GrvtAPI:
     def candle_page(
         self, instrument, interval, start_ns, end_ns, cursor="", *, price_type="TRADE"
     ):
+        """Return one page, newest first; ``next`` is this client's own cursor.
+
+        GRVT's cursor returns a single candle and then reports the end, which
+        silently cut every query at 1,000 candles. Page by moving the inclusive
+        ``end_time`` below the oldest candle received instead.
+        """
+        if cursor:
+            before = cursor.removeprefix(CANDLE_CURSOR)
+            if before == cursor or not before.isdecimal():
+                # Cursors saved before this change; the caller restarts the query.
+                raise CursorRejected("unusable venue candle cursor")
+            end_ns = int(before)
         response = self._post(
             "kline",
             {
@@ -203,14 +216,24 @@ class GrvtAPI:
                 "start_time": str(start_ns),
                 "end_time": str(end_ns),
                 "limit": 1000,
-                "cursor": cursor,
+                "cursor": "",
             },
         )
         if not isinstance(response["result"], list):
             raise APIError("candle response missing result list")
-        response.setdefault("next", "")
-        if not isinstance(response["next"], str):
+        more = response.get("next", "")
+        if not isinstance(more, str):
             raise APIError("invalid candle cursor")
+        response["next"] = ""
+        if more:
+            try:
+                oldest = min(int(row["open_time"]) for row in response["result"])
+            except (KeyError, TypeError, ValueError) as exc:
+                raise APIError("candle page has more data but no usable time") from exc
+            if oldest > end_ns:
+                raise APIError("candle page is newer than the requested end")
+            if oldest > start_ns:
+                response["next"] = f"{CANDLE_CURSOR}{oldest - 1}"
         return response
 
     def market_snapshot(self, route, instrument=None):
